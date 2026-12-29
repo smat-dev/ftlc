@@ -33,7 +33,7 @@ void Parser::init_exceptions() {
     throw_point_->body = mk_stmt(StmtKind::Block, {});
     throw_point_->may_throw = true;
     prog_.throw_point = throw_point_;
-    exc_isa_ = fn("__ftl_exc_isa", int_type, {int_type, int_type});
+    exc_isa_ = fn("__ftl_exc_isa", long_type, {int_type, int_type});
     exc_end_ = fn("__ftl_exc_end", void_type, {ptr(long_type)});
     exc_free_ = fn("__ftl_exc_free", void_type, {long_type, long_type});
 }
@@ -82,6 +82,16 @@ bool Parser::class_ptr_catch(Type* thrown, Type* caught) {
 
 bool Parser::catchable_base(Type* base, Type* derived) {
     return is_base_of(base, derived, nullptr) && base_subobjects(base, derived) == 1 && public_base(base, derived);
+}
+
+// Zero is a miss. Positive values are biased fixed offsets. A negative
+// result complements the virtual pointer slot and the offset within its base.
+i64 Parser::catch_adjustment(Type* base, Type* derived, bool pointer) {
+    u32 off = 0;
+    if (pointer)
+        if (const VBase* v = vbase_path(base, derived, &off))
+            return ~i64((u64(v->ptr_offset) << 32) | off);
+    return is_base_of(base, derived, &off) ? i64(off) + 1 : 1;
 }
 
 int Parser::exc_type_id(Type* t) {
@@ -182,7 +192,7 @@ Expr* Parser::throw_expr(SrcLoc loc) {
         seq = comma(seq, el ? el : t->is_class() ? copy_into(obj, e, loc, true) : copy_owning(obj, e, loc, true));
         seq = comma(seq, assign(var_ref(exc_obj_, loc), cast(var_ref(p, loc), ptr(void_type))));
         thrown = exc_type_id(t);
-        seq = comma(seq, assign(var_ref(exc_type_, loc), int_lit(thrown, int_type, loc)));
+        seq = comma(seq, assign(var_ref(exc_type_, loc), symbol_lit(IR::SymKind::ExcTypeId, thrown, int_type, loc)));
     }
     if (!thrown) {
         Expr* none = bin(ExprKind::Eq, int_type, cast(var_ref(exc_hobj_, loc), long_type), int_lit(0, long_type));
@@ -296,33 +306,34 @@ Stmt* Parser::try_stmt(SrcLoc loc, Vec<Stmt*>* prefix, bool rethrow, const TryPa
             int caught = exc_type_id(base);
             caught_types_.push_back(caught);
             h->expr = bin(ExprKind::Ne, int_type,
-                call(exc_isa_, {var_ref(exc_type_, hl), int_lit(caught, int_type, hl)}, hl), int_lit(0, int_type));
+                call(exc_isa_, {var_ref(exc_type_, hl), symbol_lit(IR::SymKind::ExcTypeId, caught, int_type, hl)}, hl), int_lit(0, long_type));
             no_exc_check_ = saved2;
             if (name) {
                 Expr* objp = cast(var_ref(exc_obj_, hl), ptr(base));
                 if (base->is_ptr() && base->base->is_struct()) {
                     Var* pv = new_temp(long_type, hl);
-                    Var* k = new_temp(int_type, hl);
+                    Var* k = new_temp(long_type, hl);
                     Expr* raw = comma(assign(var_ref(pv, hl), deref(cast(var_ref(exc_obj_, hl), ptr(long_type)), hl)),
-                                      assign(var_ref(k, hl), call(exc_isa_, {var_ref(exc_type_, hl), int_lit(caught, int_type, hl)}, hl)));
+                                      assign(var_ref(k, hl), call(exc_isa_, {var_ref(exc_type_, hl), symbol_lit(IR::SymKind::ExcTypeId, caught, int_type, hl)}, hl)));
                     Expr* at = bin(ExprKind::Add, long_type, var_ref(pv, hl),
-                                   cast(bin(ExprKind::Sub, int_type, var_ref(k, hl), int_lit(1, int_type, hl)), long_type));
-                    Expr* via = deref(cast(bin(ExprKind::Sub, long_type, var_ref(pv, hl),
-                                               cast(bin(ExprKind::Add, int_type, var_ref(k, hl), int_lit(1, int_type, hl)), long_type)),
-                                           ptr(long_type)), hl);
+                                   bin(ExprKind::Sub, long_type, var_ref(k, hl), int_lit(1, long_type, hl)));
+                    Expr* packed = un(ExprKind::BitNot, long_type, var_ref(k, hl));
+                    Expr* field = bin(ExprKind::Shr, long_type, packed, int_lit(32, int_type, hl));
+                    Expr* inside = bin(ExprKind::BitAnd, long_type, packed, int_lit(0xffffffff, long_type, hl));
+                    Expr* vb = deref(cast(bin(ExprKind::Add, long_type, var_ref(pv, hl), field), ptr(long_type)), hl);
+                    Expr* via = bin(ExprKind::Add, long_type, vb, inside);
                     Expr* adj = mk(ExprKind::Cond, long_type, hl);
                     adj->a = bin(ExprKind::Ne, int_type, var_ref(pv, hl), int_lit(0, long_type, hl));
-                    adj->b = cond_of({long_type, bin(ExprKind::Lt, int_type, var_ref(k, hl), int_lit(0, int_type, hl)), via, at}, hl);
+                    adj->b = cond_of({long_type, bin(ExprKind::Lt, int_type, var_ref(k, hl), int_lit(0, long_type, hl)), via, at}, hl);
                     adj->c = int_lit(0, long_type, hl);
                     Var* slot = new_temp(long_type, hl);
                     objp = cast(comma(comma(raw, assign(var_ref(slot, hl), adj)), addr_of(var_ref(slot, hl))), ptr(base));
                 } else if (base->is_struct())
                     objp = cast(
                         bin(ExprKind::Add, long_type, cast(var_ref(exc_obj_, hl), long_type),
-                            cast(bin(ExprKind::Sub, int_type,
-                                     call(exc_isa_, {var_ref(exc_type_, hl), int_lit(caught, int_type, hl)}, hl),
-                                     int_lit(1, int_type, hl)),
-                                long_type)),
+                            bin(ExprKind::Sub, long_type,
+                                call(exc_isa_, {var_ref(exc_type_, hl), symbol_lit(IR::SymKind::ExcTypeId, caught, int_type, hl)}, hl),
+                                int_lit(1, long_type, hl))),
                         ptr(base)
                     );
                 Stmt* d = mk_stmt(StmtKind::Decl, hl);
@@ -353,7 +364,7 @@ Stmt* Parser::try_stmt(SrcLoc loc, Vec<Stmt*>* prefix, bool rethrow, const TryPa
                     if (base->is_owning()) register_live(v);
                     if (base->mem_of && !base->is_ptr()) {
                         Expr* c = bin(ExprKind::Eq, int_type, var_ref(exc_type_, hl),
-                                      int_lit(exc_type_id(nullptr_type), int_type, hl));
+                                      symbol_lit(IR::SymKind::ExcTypeId, exc_type_id(nullptr_type), int_type, hl));
                         d->expr = comma(d->expr, when(c, assign(var_ref(v, hl), int_lit(0, nullptr_type, hl)), hl));
                     }
                 }
@@ -410,65 +421,78 @@ Expr* Parser::throw_to_terminate(Expr* e, SrcLoc loc) {
 }
 
 void Parser::exc_current_body() {
-    if (const Entry* te = std_entry(interner().intern("__ftl_exc_type_info")); te && te->kind == EntryKind::Func)
-        if (Func* f = static_cast<Func*>(te->p); f->referenced && !f->body) {
-            Func* saved = fn_;
-            fn_ = f;
-            Stmt* body = mk_stmt(StmtKind::Block, SrcLoc{});
-            for (usize a = 0; exc_active_ && a < exc_types_.size(); ++a) {
-                Stmt* c = mk_stmt(StmtKind::If, SrcLoc{});
-                c->expr = bin(ExprKind::LogAnd, int_type,
-                              bin(ExprKind::Ne, int_type, cast(var_ref(exc_hobj_, SrcLoc{}), long_type), int_lit(0, long_type)),
-                              bin(ExprKind::Eq, int_type, var_ref(exc_htype_, SrcLoc{}), int_lit(i64(a) + 1, int_type)));
-                c->body = return_of(cast(addr_of(typeid_object(exc_types_[a], SrcLoc{})), f->ty->base), SrcLoc{});
-                body->list().push_back(c);
-            }
-            body->list().push_back(return_of(cast(int_lit(0, long_type, SrcLoc{}), f->ty->base), SrcLoc{}));
-            f->body = body;
-            fn_ = saved;
-            drain_lazy();
-        }
-    const Entry* ce = hook_entry(HookId::lib_exc_current);
-    if (!ce || ce->kind != EntryKind::Func) return;
-    Func* f = static_cast<Func*>(ce->p);
-    if (f->body || f->ty->params.size() != 1) return;
-    if (f->params.empty()) {
-        Var* v = new_var(0, f->ty->params[0]);
-        f->params.push_back(v);
-        f->locals.push_back(v);
-    }
     SrcLoc loc{};
-    Func* saved = fn_;
-    bool saved_check = no_exc_check_;
-    fn_ = f;
-    no_exc_check_ = true;
-    Stmt* body = mk_stmt(StmtKind::Block, loc);
-    Type* rt_ty = f->ty->base;
-    if (exc_active_) {
+    auto build = [&](Func* f, bool info) {
+        if (f->body || (info && !f->referenced && !(prog_.sharded && exc_active_))) return;
+        if (prog_.sharded && !exc_active_ && !f->referenced) return;
+        if (!info && f->params.empty()) {
+            Var* v = new_var(0, f->ty->params[0]);
+            f->params.push_back(v);
+            f->locals.push_back(v);
+        }
+        Override in_fn(fn_, f);
+        Override no_check(no_exc_check_, true);
+        Var* object = info ? exc_hobj_ : exc_obj_;
+        Var* type = info ? exc_htype_ : exc_type_;
+        auto present = [&] {
+            return bin(ExprKind::Ne, int_type, cast(var_ref(object, loc), long_type), int_lit(0, long_type));
+        };
+        Stmt* body = mk_stmt(StmtKind::Block, loc);
+        Stmt* sw = nullptr;
+        if (prog_.sharded && object) {
+            f->rare.own().dispatch_kind = IR::SymKind::ExcTypeId;
+            if (info) {
+                if (!f->rare.get().symbol) f->rare.own().symbol = arena().make<IR::LinkInfo>();
+                f->rare.get().symbol->key = "__ftl_exc_type_info";
+            }
+            sw = mk_stmt(StmtKind::Switch, loc);
+            sw->expr = cond_of({int_type, present(), var_ref(type, loc), int_lit(0, int_type)}, loc);
+            sw->body = mk_stmt(StmtKind::Block, loc);
+            body->list().push_back(sw);
+        }
+        Type* rt_ty = f->ty->base;
         const Entry* we = hook_entry(HookId::lib_exc_what);
         Type* xt = we && we->kind == EntryKind::Func ? static_cast<Func*>(we->p)->ty->params[0]->base : nullptr;
-        for (usize a = 0; a < exc_types_.size(); ++a) {
+        for (usize a = 0; object && a < exc_types_.size(); ++a) {
             Type* t = exc_types_[a];
-            Stmt* c = mk_stmt(StmtKind::If, loc);
-            c->expr = bin(ExprKind::LogAnd, int_type,
-                          bin(ExprKind::Ne, int_type, cast(var_ref(exc_obj_, loc), long_type), int_lit(0, long_type)),
-                          bin(ExprKind::Eq, int_type, var_ref(exc_type_, loc), int_lit(i64(a) + 1, int_type)));
             Stmt* then = mk_stmt(StmtKind::Block, loc);
-            u32 off = 0;
-            if (xt && t->is_struct() && (t->sd == xt->sd || is_base_of(xt, t, &off))) {
-                Expr* b = cast(bin(ExprKind::Add, long_type, cast(var_ref(exc_obj_, loc), long_type), int_lit(off, long_type)), ptr(xt));
-                then->list().push_back(expr_stmt(
-                    assign(deref(var_ref(f->params[0], loc), loc), lib_call(HookId::lib_exc_what, {b}, loc)), loc));
+            if (info) {
+                then->list().push_back(return_of(cast(addr_of(typeid_object(t, loc, prog_.sharded)), rt_ty), loc));
+            } else {
+                u32 off = 0;
+                if (xt && t->is_struct() && (t->sd == xt->sd || is_base_of(xt, t, &off))) {
+                    Expr* b = cast(bin(ExprKind::Add, long_type, cast(var_ref(object, loc), long_type), int_lit(off, long_type)), ptr(xt));
+                    then->list().push_back(expr_stmt(
+                        assign(deref(var_ref(f->params[0], loc), loc), lib_call(HookId::lib_exc_what, {b}, loc)), loc));
+                }
+                then->list().push_back(return_of(cast(decay(str_literal(exc_type_name(t), loc)), rt_ty), loc));
             }
-            then->list().push_back(return_of(cast(decay(str_literal(exc_type_name(t), loc)), rt_ty), loc));
-            c->body = then;
-            body->list().push_back(c);
+            if (sw) {
+                Stmt* arm = mk_stmt(StmtKind::Case, loc);
+                arm->case_value = i64(a) + 1;
+                sw->list().push_back(arm);
+                sw->body->list().push_back(arm);
+                sw->body->list().push_back(then);
+            } else {
+                Stmt* c = mk_stmt(StmtKind::If, loc);
+                c->expr = bin(ExprKind::LogAnd, int_type, present(),
+                              bin(ExprKind::Eq, int_type, var_ref(type, loc), int_lit(i64(a) + 1, int_type)));
+                c->body = then;
+                body->list().push_back(c);
+            }
         }
+        body->list().push_back(return_of(cast(int_lit(0, long_type, loc), rt_ty), loc));
+        f->body = body;
+    };
+    if (const Entry* te = std_entry(interner().intern("__ftl_exc_type_info")); te && te->kind == EntryKind::Func)
+        build(static_cast<Func*>(te->p), true);
+    else if (prog_.sharded && exc_active_)
+        build(internal_func(interner().intern("__ftl_exc_type_info"), ptr(void_type), {}), true);
+    drain_lazy();
+    if (const Entry* ce = hook_entry(HookId::lib_exc_current); ce && ce->kind == EntryKind::Func) {
+        Func* f = static_cast<Func*>(ce->p);
+        if (f->ty->params.size() == 1) build(f, false);
     }
-    body->list().push_back(return_of(cast(int_lit(0, long_type, loc), rt_ty), loc));
-    f->body = body;
-    fn_ = saved;
-    no_exc_check_ = saved_check;
     drain_lazy();
 }
 
@@ -477,6 +501,7 @@ struct ThrowFilter {
     Func* terminate = nullptr;
     const Vec<u8>* catchable = nullptr;
     Vec<Expr*>* rewritten = nullptr;
+    const Program* program = nullptr;
 };
 struct TryCalls {
     Vec<Func*> cond, handlers;
@@ -510,6 +535,14 @@ static void collect_calls(Expr* e, Vec<Func*>& out, const ThrowFilter& tf) {
             Func* f = e->fn;
             while (f->link) f = f->link;
             out.push_back(f);
+        } else if (e->kind == ExprKind::Syscall && asm_kind(e) == AsmOp::NakedBlob && tf.program) {
+            const auto& refs = tf.program->asm_refs;
+            if (auto it = refs.find(asm_arg(e)); it != refs.end())
+                for (auto& ref : it->second)
+                    if (Func* target = ref.fn) {
+                        while (target->link) target = target->link;
+                        out.push_back(target);
+                    }
         } else {
             if (Expr* c = e->third()) collect_calls(c, out, tf);
             if (!calls_nothing(e->b)) collect_calls(e->b, out, tf);
@@ -562,24 +595,25 @@ void Parser::finish_exceptions() {
     for (usize a = 0; a < exc_types_.size(); ++a)
         for (usize b = 0; b < exc_types_.size(); ++b) {
             if (!catches(a, b)) continue;
-            u32 off = 0;
-            if (a != b && exc_types_[b]->is_struct() && !is_base_of(exc_types_[b], exc_types_[a], &off)) off = 0;
-            bool via_vbase = false;
-            if (a != b && class_ptr_catch(exc_types_[a], exc_types_[b])) {
-                if (!is_base_of(exc_types_[b]->base, exc_types_[a]->base, &off)) off = 0;
-                if (exc_types_[a]->base->is_struct())
-                    for (const VBase& v : exc_types_[a]->base->sd->vbases)
-                        if (v.ty->sd == exc_types_[b]->base->sd) off = v.ptr_offset, via_vbase = true;
+            Type *from = exc_types_[a], *to = exc_types_[b];
+            i64 adjustment = 1;
+            if (a != b && to->is_struct()) adjustment = catch_adjustment(to, from, false);
+            else if (a != b && class_ptr_catch(from, to) && to->base->is_struct())
+                adjustment = catch_adjustment(to->base, from->base, true);
+            if (prog_.sharded) {
+                prog_.matches.push_back({i32(a + 1), i32(b + 1), adjustment});
+                continue;
             }
             Expr* term =
                 bin(ExprKind::LogAnd, int_type,
-                    bin(ExprKind::Eq, int_type, var_ref(tv, loc), int_lit(i64(a) + 1, int_type)),
-                    bin(ExprKind::Eq, int_type, var_ref(cv, loc), int_lit(i64(b) + 1, int_type)));
-            if (off == 0 && !via_vbase) r = bin(ExprKind::LogOr, int_type, r, term);
-            else offset_terms.push_back({term, via_vbase ? -1 - i64(off) : i64(off) + 1});
+                    bin(ExprKind::Eq, int_type, var_ref(tv, loc), symbol_lit(IR::SymKind::ExcTypeId, i64(a) + 1, int_type)),
+                    bin(ExprKind::Eq, int_type, var_ref(cv, loc), symbol_lit(IR::SymKind::ExcTypeId, i64(b) + 1, int_type)));
+            if (adjustment == 1) r = bin(ExprKind::LogOr, int_type, r, term);
+            else offset_terms.push_back({term, adjustment});
         }
+    r = cast(r, long_type);
     for (auto& [term, code] : offset_terms)
-        r = cond_of({int_type, term, int_lit(code, int_type, loc), r}, loc);
+        r = cond_of({long_type, term, int_lit(code, long_type, loc), r}, loc);
     exc_isa_->body = block_of({return_of(r, loc)}, loc);
     {
         Override in_end(fn_, exc_end_);
@@ -613,29 +647,55 @@ void Parser::finish_exceptions() {
         Stmt* fb = mk_stmt(StmtKind::Block, loc);
         Expr* fobj = var_ref(exc_free_->params[0], loc);
         Expr* fty = var_ref(exc_free_->params[1], loc);
+        Stmt* sw = nullptr;
+        auto release = [&](Expr* size) {
+            return expr_stmt(rt_call("free", {cast(bin(ExprKind::Sub, long_type, fobj, size), ptr(void_type))}, loc), loc);
+        };
+        if (prog_.sharded) {
+            exc_free_->rare.own().dispatch_kind = IR::SymKind::ExcTypeId;
+            sw = mk_stmt(StmtKind::Switch, loc);
+            sw->expr = fty;
+            sw->body = mk_stmt(StmtKind::Block, loc);
+            fb->list().push_back(sw);
+        }
         for (usize a = 0; a < exc_types_.size(); ++a) {
             Type* t = exc_types_[a];
-            if (!t->is_owning() && (!t->is_struct() || !full_dtor(t))) continue;
+            bool dtor = t->is_owning() || (t->is_struct() && full_dtor(t));
+            if (sw && (dtor || exc_header_size(t) != 16)) {
+                Stmt* cs = mk_stmt(StmtKind::Case, loc);
+                cs->case_value = i64(a) + 1;
+                sw->list().push_back(cs);
+                auto& list = sw->body->list();
+                list.push_back(cs);
+                if (dtor) list.push_back(expr_stmt(destroy_any(deref(cast(fobj, ptr(t)), loc)), loc));
+                list.push_back(release(int_lit(exc_header_size(t), long_type)));
+                list.push_back(return_of(nullptr, loc));
+            }
+            if (sw || !dtor) continue;
             Stmt* c = mk_stmt(StmtKind::If, loc);
-            c->expr = bin(ExprKind::Eq, int_type, fty, int_lit(i64(a) + 1, long_type));
+            c->expr = bin(ExprKind::Eq, int_type, fty, symbol_lit(IR::SymKind::ExcTypeId, i64(a) + 1, long_type));
             c->body = expr_stmt(destroy_any(deref(cast(fobj, ptr(t)), loc)), loc);
             fb->list().push_back(c);
         }
         Expr* hs = int_lit(16, long_type);
         for (usize a = 0; a < exc_types_.size(); ++a) {
-            if (exc_header_size(exc_types_[a]) == 16) continue;
-            hs = cond_of({long_type, bin(ExprKind::Eq, int_type, fty, int_lit(i64(a) + 1, long_type)),
+            if (sw || exc_header_size(exc_types_[a]) == 16) continue;
+            hs = cond_of({long_type, bin(ExprKind::Eq, int_type, fty, symbol_lit(IR::SymKind::ExcTypeId, i64(a) + 1, long_type)),
                 int_lit(exc_header_size(exc_types_[a]), long_type), hs}, loc);
         }
-        fb->list().push_back(
-            expr_stmt(rt_call("free", {cast(bin(ExprKind::Sub, long_type, fobj, hs), ptr(void_type))}, loc), loc)
-        );
+        fb->list().push_back(release(hs));
         exc_free_->body = fb;
     }
     Vec<u8> catchable(exc_types_.size() + 1, 1);
     Vec<Expr*> rewritten;
     ThrowFilter tf;
-    if (prog_.uncaught && !catch_all_ && !has_coro_) {
+    if (prog_.sharded)
+        for (Func* f : prog_.funcs)
+            if (((!f->body && !f->link && !f->runtime) ||
+                 f->rare.get().dispatch_kind != IR::SymKind::None || f == global_init_ || f == tls_lazy_)
+                && !f->is_noexcept && !f->strict_noexcept)
+                f->may_throw = f->exc_checks = true;
+    if (!prog_.sharded && prog_.uncaught && !catch_all_ && !has_coro_) {
         for (usize a = 0; a < exc_types_.size(); ++a) {
             catchable[a + 1] =
                 any_of(caught_types_, [&](int c) { return catches(a, usize(c) - 1); });
@@ -651,8 +711,9 @@ void Parser::finish_exceptions() {
     }
     Vec<Pair<Func*, Vec<Func*>>> graph;
     Vec<Pair<u32, Vec<TryCalls>>> tries;
-    auto collect = [&](u32 i, const ThrowFilter& filter) {
+    auto collect = [&](u32 i, ThrowFilter filter) {
         Vec<TryCalls> t;
+        filter.program = &prog_;
         collect_calls(graph[i].first->body, graph[i].second, filter, has_coro_ ? nullptr : &t);
         if (!t.empty()) tries.push_back({i, std::move(t)});
     };

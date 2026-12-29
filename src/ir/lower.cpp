@@ -342,7 +342,7 @@ static void place_sections(LowerShared& sh, const Vec<Pair<Var*, u32>>& bounds) 
         obj.data.resize(obj.size, 0);
         obj.align = max(obj.align, al);
         obj.zero &= g.zero, obj.readonly &= g.readonly;
-        for (const Global::Reloc& r : g.relocs) obj.relocs.push_back({r.offset + at, r.string_index, r.global_index, r.addend});
+        for (Global::Reloc r : g.relocs) r.offset += at, obj.relocs.push_back(r);
         g.relocs.clear();
         moved[v->id] = {it->second, at};
         sh.section_at[v] = at;
@@ -368,9 +368,21 @@ class Lowerer {
     static Module run(Program& prog, const LowerOptions& opts) {
         LowerShared sh{prog, opts};
         Module& mod = sh.mod;
+        if (prog.sharded) {
+            mod.shard = std::make_unique<ShardMeta>();
+            mod.shard->symbols = std::move(prog.symbols);
+            mod.shard->matches = std::move(prog.matches);
+            mod.shard->casts = std::move(prog.casts);
+            mod.shard->objects.reserve(prog.globals.size());
+        }
         mod.strings = std::move(*prog.strings);
         mod.string_used.assign(mod.strings.size(), false);
-        mod.global_uses_ready = true;
+        if (prog.sharded) mod.shard->string_order.assign(mod.strings.size(), ~u64{0});
+        auto string_use = [&](i32 k, u64 order) {
+            mod.string_used[k] = true;
+            if (prog.sharded) mod.shard->string_order[k] = min(mod.shard->string_order[k], order);
+        };
+        mod.global_uses_ready = !prog.sharded;
         for (usize k = 0; k < prog.globals.size(); ++k) prog.globals[k]->id = i32(k);
         for (Var* v : prog.global_aliases) {
             Var* t = v->alias;
@@ -382,14 +394,21 @@ class Lowerer {
             return !f->body;
         };
         for (auto& [f, g] : prog.weak_addrs)
-            if (weak_undef(f)) std::fill(g->data().begin(), g->data().end(), 0);
+            if (!prog.sharded && weak_undef(f)) std::fill(g->data().begin(), g->data().end(), 0);
         for (auto& [g, off, f] : prog.weak_inits)
-            if (weak_undef(f)) std::fill_n(g->data().begin() + off, target_ptr_size, 0);
+            if (!prog.sharded && weak_undef(f)) std::fill_n(g->data().begin() + off, target_ptr_size, 0);
         Vec<Pair<Var*, u32>> bounds = prog.section_vars.empty() ? Vec<Pair<Var*, u32>>{} : section_bounds(prog);
         mod.globals.reserve(prog.globals.size());
         for (Var* g : prog.globals) {
             Global& gl = mod.globals.emplace_back();
             gl.name = String(interner().name(g->name));
+            const auto* sym = g->rare.get().symbol;
+            if (prog.sharded) {
+                i32 owner = -1;
+                if (auto it = prog.guard_objects.find(g); it != prog.guard_objects.end()) owner = it->second->id;
+                mod.shard->objects.push_back({sym->key, sym->order(), owner, sym->linkage,
+                                              g->undefined || g->weak_undef, u8(sym->dynamic_init ? 2 : g->has_init)});
+            }
             if (!g->cdata().empty()) gl.data = std::move(g->data());
             gl.size = u32(max<usize>(g->ty->size, gl.data.size()));
             u32 by_size = gl.size >= 64 ? 64 : gl.size >= 16 ? 16 : 1;
@@ -401,7 +420,15 @@ class Lowerer {
             gl.readonly = g->ro_image && !g->tls && !g->lazy_guard && !has_mutable(g->ty);
             mod.lazy_guards |= g->lazy_guard;
             for (auto& r : g->crelocs()) {
-                if (r.target && r.target->weak_undef) [[unlikely]] {
+                if (r.kind != SymKind::None) {
+                    i64 id = 0;
+                    std::memcpy(&id, gl.data.data() + r.offset, r.width);
+                    if (r.width == 4) id = i32(id);
+                    i32 sym = prog.symbol_indices.at(Program::symbol_code(r.kind, id));
+                    gl.relocs.push_back({r.offset, -1, -1, 0, sym, r.width});
+                    continue;
+                }
+                if (r.target && r.target->weak_undef && !prog.sharded) [[unlikely]] {
                     u64 v = u64(r.addend);
                     std::memcpy(gl.data.data() + r.offset, &v, target_ptr_size);
                     continue;
@@ -409,7 +436,7 @@ class Lowerer {
                 gl.relocs.push_back(
                     {r.offset, r.target ? -1 : r.string_index, r.target ? r.target->id : -1, r.addend}
                 );
-                if (!r.target) mod.string_used[r.string_index] = true;
+                if (!r.target) string_use(r.string_index, sym ? sym->order() : 0);
             }
         }
         if (!prog.section_vars.empty()) place_sections(sh, bounds);
@@ -420,7 +447,20 @@ class Lowerer {
         {
             Lowerer l(sh, top);
             if (prog.main) l.func_of(prog.main);
-            for (Func* r : prog.roots) l.func_of(r);
+            for (auto [g, fn] : prog.local_statics) mod.shard->local_statics.push_back({g->id, l.func_of(fn)});
+            for (auto [part, hook] : prog.init_hooks)
+                static_cast<ShardFunction*>(l.func_of(part))->init_hook = l.func_of(hook);
+            for (auto [guard, helper] : prog.finalizers) mod.shard->finalizers.push_back({guard->id, l.func_of(helper)});
+            for (auto [dispatcher, helper, id] : prog.arms) {
+                auto kind = dispatcher->rare.get().dispatch_kind;
+                if (kind == SymKind::FuncPtr && id < 0) kind = SymKind::CallableId;
+                i32 sym = prog.symbol_indices.at(Program::symbol_code(kind, id));
+                mod.shard->arms.push_back({l.func_of(dispatcher), l.func_of(helper), sym});
+            }
+            for (usize k = 0; k < prog.roots.size(); ++k) {
+                Function* r = l.func_of(prog.roots[k]);
+                if (k < prog.keep_roots) mod.shard->roots.push_back(r);
+            }
         }
         for (usize done = 0; done < sh.created.size();) {
             Vec<Func*> wave(sh.created.begin() + done, sh.created.end());
@@ -459,7 +499,7 @@ class Lowerer {
                 mod.funcs.push_back(sh.node[nd].irf);
                 work.push_back(nd);
             }
-            for (i32 k : r.strings) mod.string_used[k] = true;
+            for (i32 k : r.strings) string_use(k, user && user->rare.get().symbol ? user->rare.get().symbol->order() : ~u64{0});
         };
         reach(top);
         while (!work.empty()) {
@@ -475,10 +515,11 @@ class Lowerer {
             for (usize k = 0; k < mod.strings.size(); ++k)
                 if (mod.strings[k].capacity() >= Program::large_string && !mod.string_used[k])
                     String().swap(mod.strings[k]);
-        if (!undefined_vars.empty() && opts.link) report_undefined_vars(undefined_vars);
+        if (!undefined_vars.empty() && opts.link && !prog.sharded) report_undefined_vars(undefined_vars);
         for (auto [g, u] : undefined) {
             Function* irf = LowerShared::node_of(g).irf;
             irf->undefined = true;
+            if (prog.sharded) mod.funcs.push_back(irf);
             if (g->runtime && target_host_function(irf->name)) continue;
             if (mod.host_imports.contains(irf)) continue;
             opts.undefined->push_back({g, u, irf});
@@ -506,6 +547,7 @@ class Lowerer {
                         if (!fresh) continue;
                         mod.strings.push_back(std::move(text));
                         mod.string_used.push_back(true);
+                        if (prog.sharded) mod.shard->string_order.push_back(static_cast<ShardFunction*>(f)->link_order);
                     }
                 }
         mod.main = prog.main ? LowerShared::node_of(prog.main).irf : nullptr;
@@ -677,12 +719,26 @@ class Lowerer {
     Vec<Inst*> setjmp_marks_;
 
     Function* make_ir_function(Func* f) {
-        Function* irf = arena().make<Function>();
+        Function* irf = prog_.sharded ? arena().make<ShardFunction>() : arena().make<Function>();
         irf->name = String(interner().name(f->name));
+        if (prog_.sharded) {
+            const auto* sym = f->rare.get().symbol;
+            if (!sym || sym->key.empty()) fatal("internal: missing linkage for {}", irf->name);
+            auto* shard = static_cast<ShardFunction*>(irf);
+            shard->link_key = sym->key;
+            shard->link_order = sym->order();
+            if (auto it = prog_.init_objects.find(f); it != prog_.init_objects.end()) shard->link_owner = it->second->id;
+            shard->linkage = sym->linkage;
+            shard->dispatch_kind = f->rare.get().dispatch_kind;
+            shard->throws_direct = f == prog_.throw_point;
+            shard->throw_barrier = f->strict_noexcept;
+            if (auto it = prog_.initializers.find(f); it != prog_.initializers.end())
+                shard->init_part = true, shard->init_order = it->second;
+        }
         irf->ret_ty = f->ty->base->is_aggregate() ? Ty::None : abi_ty(f->ty->base);
         irf->ret_bool = f->ty->base->kind == TypeKind::Bool;
         for (Type* p : f->ty->params) irf->params.push_back(abi_ty(p));
-        if (f->body && f->ty->base->is_aggregate() && !f->ty->params.empty()
+        if ((f->body || prog_.sharded) && f->ty->base->is_aggregate() && !f->ty->params.empty()
             && f->ty->params[0]->kind == TypeKind::Ptr) {
             irf->reg_ret = target_is_x64 && (f->attrs & FnAttr::Naked) ? sysv_ret_pieces(f->ty->base, irf->ret_pieces)
                                                                          : reg_ret_pieces(f->ty->base, irf->ret_pieces, 16);
@@ -1087,7 +1143,9 @@ class Lowerer {
         vec_tbaa_ = opts_.strict_aliasing && src->c_runtime;
         entry_ = cur_ = new_block();
         i32 id = 0;
-        for (Var* v : src->locals) v->id = id++;
+        // Dispatch arms reuse the selector's parameter slots.
+        if (prog_.sharded && src->rare.get().shared_params) id = i32(src->params.size());
+        for (; usize(id) < src->locals.size(); ++id) src->locals[id]->id = id;
         slots_.resize(id, nullptr);
         for (Var* v : src->locals)
             if (!v->alias && !v->in_return_slot && !v->at_ptr) {
@@ -1206,7 +1264,7 @@ class Lowerer {
             b->edit_insts([&](Vec<Inst*>& v) { std::rotate(v.begin(), v.begin() + n0, v.end()); });
         }
         cur_ = last;
-        if (names_addr_) f->global_uses = scan_global_uses(*f, prog_.globals.size());
+        if (names_addr_ && !prog_.sharded) f->global_uses = scan_global_uses(*f, prog_.globals.size());
         if (opts_.call_scan) {
             u8 vec = 0, s = scan_calls(*f, f->lowered_callees, vec);
             f->lowered_scan = s & scan_mem_size_load ? 0 : s | (vec ? scan_vector_insts : 0) | scan_taken;
@@ -2579,9 +2637,9 @@ class Lowerer {
     Inst* addr(Expr* e) {
         switch (e->kind) {
             case ExprKind::Var:
-                if (e->var->weak_undef) [[unlikely]]
+                if (e->var->weak_undef && !prog_.sharded) [[unlikely]]
                     return iconst(0, ptr_ty);
-                if (e->var->undefined && !names_statics(e->var->ty)) [[unlikely]]
+                if (e->var->undefined && !prog_.sharded && !names_statics(e->var->ty)) [[unlikely]]
                     refs_.undefined.push_back(e->var);
                 return e->var->global ? var_addr(e->var) : var_slot(e->var);
             case ExprKind::Deref: return value(e->a);
@@ -2949,6 +3007,11 @@ class Lowerer {
         switch (e->kind) {
             case ExprKind::Int: {
                 Ty t = value_ty(e->ty);
+                if (e->sym_kind != SymKind::None) {
+                    Inst* i = iconst(prog_.symbol_indices.at(Program::symbol_code(e->sym_kind, e->ival)), t);
+                    i->sym_const = true;
+                    return i;
+                }
                 if constexpr (target_ptr_size == 4)
                     if (e->ty->kind == TypeKind::Ptr) return iconst(i64(u32(e->ival)), Ty::I64);
                 return iconst(e->ival, t == Ty::None ? Ty::I32 : t);
@@ -3146,7 +3209,7 @@ class Lowerer {
                         return iconst(0, Ty::I64);
                     }
                 if (Inst* v = vector_builtin(e)) return v;
-                if (!e->fn->body && !e->fn->link && !e->fn->ty->base->is_aggregate()
+                if (!prog_.sharded && !e->fn->body && !e->fn->link && !e->fn->ty->base->is_aggregate()
                     && (e->fn->attrs & FnAttr::Weak)) {
                     for (Expr* a : e->cargs()) value(a);
                     if (e->fn->ty->base->is_float()) return fconst(0);
@@ -3254,17 +3317,18 @@ class Lowerer {
             }
             case ExprKind::Syscall: {
                 if (asm_imm_kind(e->ival) == AsmOp::AsmStmt) return iconst(0, Ty::I64);
-                if (asm_imm_kind(e->ival) == AsmOp::Blob || asm_imm_kind(e->ival) == AsmOp::NakedBlob)
-                    refs_.strings.push_back(i32(asm_imm_arg(e->ival) & ~asm_blob_dual));
                 if constexpr (!target_is_x64)
                     if (asm_op_is_x86_only(asm_imm_kind(e->ival)))
                         fatal(e->loc, "this x86 instruction (cpuid, rdtsc, xgetbv, lfence, sfence, x87) "
                                       "has no equivalent on {}", target_name());
                 Inst* c = f_->new_inst(Op::Syscall, Ty::I64);
                 c->imm = e->ival;
-                f_->constant_p |= asm_imm_kind(e->ival) == AsmOp::ConstantP;
-                f_->naked_asm |= asm_imm_kind(e->ival) == AsmOp::NakedBlob;
-                if (asm_imm_kind(e->ival) == AsmOp::NakedBlob && !sh_.prog.asm_refs.empty())
+                AsmOp ak = asm_imm_kind(e->ival);
+                f_->constant_p |= ak == AsmOp::ConstantP;
+                f_->naked_asm |= ak == AsmOp::NakedBlob;
+                if (ak == AsmOp::Blob || ak == AsmOp::NakedBlob)
+                    refs_.strings.push_back(i32(asm_imm_arg(e->ival) & ~asm_blob_dual));
+                if (ak == AsmOp::NakedBlob && !sh_.prog.asm_refs.empty())
                     if (auto it = sh_.prog.asm_refs.find(asm_imm_arg(e->ival)); it != sh_.prog.asm_refs.end()) {
                         Vec<AsmFix> fixes;
                         for (const Program::AsmRef& r : it->second) {
@@ -3416,7 +3480,7 @@ class Lowerer {
         if (e->ty->kind == TypeKind::Void) ty = Ty::None;
         if (e->kind == ExprKind::Cond && (ty == Ty::I32 || ty == Ty::I64) && e->b->kind == ExprKind::Int
             && e->c->kind == ExprKind::Int && e->a->kind == ExprKind::Var && !e->a->ty->is_float() && in_loop_cond_) {
-            return emit(Op::Select, ty, {zero_test(value(e->a)),iconst(e->b->ival, ty), iconst(e->c->ival, ty)});
+            return emit(Op::Select, ty, {zero_test(value(e->a)), value(e->b), value(e->c)});
         }
         Inst* slot = ty == Ty::None ? nullptr : new_alloca(8, 8);
         const Type* st = e->ty->is_float() ? Types::double_type : ty == Ty::I64 ? Types::long_type : Types::int_type;

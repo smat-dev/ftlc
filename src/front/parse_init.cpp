@@ -804,6 +804,8 @@ void Parser::write_const(Var* g, Type* ty, Expr* e, u32 off) {
             for (auto& [wf, wg] : prog_.weak_addrs)
                 if (wg == w->var) {
                     std::memcpy(g->data().data() + off, wg->data().data(), target_ptr_size);
+                    if (prog_.sharded)
+                        g->relocs().push_back({off, -1, nullptr, 0, IR::SymKind::WeakFuncPtr, target_ptr_size});
                     prog_.weak_inits.push_back({g, off, wf});
                     return;
                 }
@@ -820,7 +822,11 @@ void Parser::write_const(Var* g, Type* ty, Expr* e, u32 off) {
 
 bool Parser::write_scalar(Var* g, Type* ty, Expr* e, u32 off) {
     u8* at = g->data().data() + off;
-    if (e->kind == ExprKind::Int && !ty->is_float()) return std::memcpy(at, &e->ival, ty->size), true;
+    if (e->kind == ExprKind::Int && !ty->is_float()) {
+        if (e->sym_kind != IR::SymKind::None && (ty->size == 4 || ty->size == 8))
+            g->relocs().push_back({off, -1, nullptr, 0, e->sym_kind, u8(ty->size)});
+        return std::memcpy(at, &e->ival, ty->size), true;
+    }
     if (e->kind == ExprKind::Float) return write_float_const(at, ty->is_float() ? ty : e->ty, e->fval), true;
     ConstVal c = const_value(e);
     switch (c.kind) {

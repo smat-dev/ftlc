@@ -89,7 +89,8 @@ String Parser::sig_key(Type* fty) {
 }
 
 String Parser::wrap_key(Type* fty) {
-    return sig_key(fty) + (fty->fn_const ? " const" : "") + (fty->mref == 2 ? "&&" : "") + (fty->nx ? " noexcept" : "");
+    return sig_key(fty) + (fty->fn_const ? " const" : "")
+        + (fty->mref == 2 ? "&&" : fty->mref ? "&" : "") + (fty->nx ? " noexcept" : "");
 }
 
 i64 Parser::func_id(Func* f, Type* sig) {
@@ -101,6 +102,7 @@ i64 Parser::func_id(Func* f, Type* sig) {
     if (!id) {
         id = first_func_id + i64(func_by_id_.size());
         func_by_id_.push_back(f);
+        if (prog_.sharded) address_signatures_.push_back(sig);
         addr_taken_[sig_key(view != f ? visible_func_type(f) : sig)].push_back(f);
     }
     i64 r = id;
@@ -132,7 +134,7 @@ Expr* Parser::func_address(Func* f, SrcLoc loc) {
             return cast(var_ref(g, loc), ptr(vt));
         }
     }
-    return int_lit(id, ptr(vt), loc);
+    return symbol_lit(IR::SymKind::FuncPtr, id, ptr(vt), loc);
 }
 
 Func* Parser::overload_for(Func* head, Type* fty) {
@@ -211,6 +213,12 @@ Func* Parser::specialization_of_type(const Vec<TemplateDef*>& tds, Type* fty, Sr
         args.push_back(un(ExprKind::Deref, t, cast(int_lit(0, long_type, loc), ptr(t))));
         args.back()->xvalue = p->kind == TypeKind::Ref && p->rref;
     }
+    auto matches = [&](Func* f) {
+        if (!f) return false;
+        if (f->cls && (f->ref_qual != fty->mref || f->const_method != fty->fn_const
+                       || f->vol_method != fty->fn_vol)) return false;
+        return func_has_type(f, fty);
+    };
     Vec<Func*> found;
     for (TemplateDef* td : tds) {
         Vec<TArg> bound;
@@ -218,14 +226,18 @@ Func* Parser::specialization_of_type(const Vec<TemplateDef*>& tds, Type* fty, Sr
         Vec<Expr*> a = args;
         Func* f = nullptr;
         if (softly([&] { return deduce(td, a, bound); })) f = instantiate_func(td, bound);
-        if (!f || !func_has_type(f, fty)) {
-            if (given) bound = *given;
+        if (!matches(f)) {
             Type* pat = td->pattern;
             if (!pat || pat->kind != TypeKind::Func || !pat->base) continue;
             if (!deduce_funcaddr(td, fty, bound) || (td->constraints() && !check_constraints(td, bound))) continue;
+            if (given && !given->empty()) {
+                Vec<TArg> explicit_args = *given;
+                deduce_spec_rest(td, explicit_args, fty);
+                if (!softly([&] { return same_targs(bound, template_args(td, explicit_args)); })) continue;
+            }
             f = instantiate_func(td, bound);
         }
-        if (f && func_has_type(f, fty) && !contains(found, f)) found.push_back(f);
+        if (matches(f) && !contains(found, f)) found.push_back(f);
     }
     Func* best = nullptr;
     for (Func* f : found)
@@ -268,6 +280,15 @@ Func* Parser::dispatcher_for(Type* fty, bool wrapper, bool noproto) {
         it->second.user_call |= !in_runtime();
         return it->second.fn;
     }
+    // Plain pointers can be produced by another worker. Create their
+    // dispatcher before iterating the dispatcher map to build bodies.
+    if (prog_.sharded && wrapper) dispatcher_for(func(fty->base, fty->params, false), false);
+    // sig_key merges noexcept and ordinary pointers. Use the same ABI
+    // regardless of which conversion the worker encountered first.
+    if (prog_.sharded && !wrapper && fty->nx) {
+        fty = arena().make<Type>(*fty);
+        fty->nx = false;
+    }
     u32 name = interner().intern((wrapper ? "__ftl_function_call<" : "__ftl_fnptr_call<") + sig_key(fty) + ">");
     Vec<Type*> ps;
     bool sret = fty->base->is_aggregate();
@@ -283,6 +304,7 @@ Func* Parser::dispatcher_for(Type* fty, bool wrapper, bool noproto) {
     d->fp_id = u8(id_last ? ps.size() - 1 : d->hidden);
     d->dispatcher = true;
     d->wrapper_dispatch = wrapper;
+    d->rare.own().dispatch_kind = IR::SymKind::FuncPtr;
     d->is_noexcept = wrapper && fty->nx;
     if (sret) d->params[0]->name = sym_ret_;
     if (d->ty->variadic) d->params.push_back(d->va = new_var(0, ptr(char_type))), d->locals.push_back(d->va);
@@ -623,7 +645,7 @@ Expr* Parser::member_fn_pointer(Func* f, Type* cls, SrcLoc loc) {
     use(f);
     Func* target = f->is_virtual ? dispatcher_of(f) : f;
     Type* mt = member_fn_type(f, cls);
-    return int_lit(func_id(target, mt->base), mt, loc);
+    return symbol_lit(IR::SymKind::FuncPtr, func_id(target, mt->base), mt, loc);
 }
 Type* Parser::member_fn_type(Func* f, Type* cls) {
     Type* mft = own_fn_type(f);
@@ -849,6 +871,7 @@ Expr* Parser::closure_to_fn_ptr(Type* cls, Type* fty, SrcLoc loc) {
         if (sret) ps.push_back(ptr(fty->base));
         for (Type* p : fty->params) ps.push_back(p);
         t = internal_func(name, fty->base, ps);
+        t->attrs |= FnAttr::Internal;
         t->loc = loc;
         t->ty->nx = fty->nx;
         t->hidden = sret ? 1 : 0;
@@ -1193,7 +1216,7 @@ Expr* Parser::assign_function(Expr* obj, Expr* c, SrcLoc loc, Expr* made) {
             callables_.push_back(cls);
         }
         if (is_rvalue(c)) c->xvalue = true;
-        id = int_lit(-cid, long_type, loc);
+        id = symbol_lit(IR::SymKind::CallableId, -cid, long_type, loc);
         if (inline_bits) {
             Var* tmp = new_temp(array(long_type, 2), loc);
             Expr* make = copy_into(un(ExprKind::Deref, cls, cast(addr_of(var_ref(tmp, loc)), ptr(cls))), c, loc, true);
@@ -1357,6 +1380,7 @@ bool Parser::build_callable_manager() {
     if (!e || e->kind != EntryKind::Func) return false;
     Func* d = static_cast<Func*>(e->p);
     callable_mgr_ = d;
+    d->rare.own().dispatch_kind = IR::SymKind::CallableId;
     built_callables_ = callables_.size();
     if (d->params.size() != d->ty->params.size()) {
         d->params.clear();
@@ -1394,11 +1418,11 @@ bool Parser::build_callable_manager() {
         if (!inl) addr = un(ExprKind::Deref, ptr(void_type), cast(addr, ptr(ptr(void_type))));
         Expr* type = int_lit(0, ptr(void_type), loc);
         const Entry* ti = std_entry(interner().intern("type_info"));
-        if (ti && ti->kind == EntryKind::Type && static_cast<Type*>(ti->p)->sd->complete) {
+        if (prog_.sharded || (ti && ti->kind == EntryKind::Type && static_cast<Type*>(ti->p)->sd->complete)) {
             Type* shown = c;
             if (c->sd->fields.size() == 1 && interner().name(c->sd->fields[0].name) == "__ftl_target")
                 shown = c->sd->fields[0].ty;
-            type = cast(addr_of(typeid_object(shown, loc)), ptr(void_type));
+            type = cast(addr_of(typeid_object(shown, loc, prog_.sharded)), ptr(void_type));
         }
         Expr* third = cond_of({ptr(void_type), op_is(3), addr, type}, loc);
         Expr* inner = cond_of({ptr(void_type), op_is(1), kill, third}, loc);
@@ -1533,6 +1557,7 @@ bool Parser::build_fp_wide() {
     for (int sse = 0; sse < 2; ++sse) {
         Func* w = fp_wide_[sse];
         if (!w) continue;
+        w->rare.own().dispatch_kind = IR::SymKind::FuncPtr;
         Override in_w(fn_, w);
         Stmt* sw = mk_stmt(StmtKind::Switch, loc);
         sw->expr = var_node(w->params[0], long_type, loc);
@@ -1723,7 +1748,8 @@ bool Parser::build_fn_dispatchers() {
             continue;
         bool data_arms = data_other && !info.fty->variadic && !info.wrapper && fp_words(info.fty);
         Vec<Func*> ext;
-        const Vec<Func*>* all = &fns;
+        // Sharded wrappers delegate positive IDs to the plain dispatcher.
+        const Vec<Func*>* all = prog_.sharded && info.wrapper ? &ext : &fns;
         if (data_arms) {
             ext = fns;
             for (Func* f : fp_data_fns_)
@@ -1857,7 +1883,7 @@ bool Parser::build_fn_dispatchers() {
         };
         auto returned = [&](Stmt* to, Expr* c) {
             Stmt* r = mk_stmt(StmtKind::Return, loc);
-            if (info.fty->base->kind == TypeKind::Void) to->list().push_back(expr_stmt(c, loc));
+            if (sret || info.fty->base->kind == TypeKind::Void) to->list().push_back(expr_stmt(c, loc));
             else r->expr = c;
             to->list().push_back(r);
         };
@@ -1983,6 +2009,20 @@ bool Parser::build_fn_dispatchers() {
         }
         sw->body = body;
         Stmt* outer = block_of({sw}, loc);
+        if (prog_.sharded && info.wrapper) {
+            Func* plain_fn = fp_dispatchers_.at("P:" + sk).fn;
+            Expr* c = mk(ExprKind::Call, sret ? void_type : info.fty->base, loc);
+            c->fn = plain_fn;
+            if (sret) c->args().push_back(var_node(d->params[0], d->params[0]->ty, loc));
+            if (plain_fn->fp_id == plain_fn->hidden) c->args().push_back(id_e);
+            for (usize i = first; i < args_end; ++i) c->args().push_back(var_node(d->params[i], d->params[i]->ty, loc));
+            if (plain_fn->fp_id != plain_fn->hidden) c->args().push_back(id_e);
+            Stmt* valid = mk_stmt(StmtKind::If, loc);
+            valid->expr = bin(ExprKind::Gt, int_type, id_e, int_lit(0, long_type, loc));
+            valid->body = mk_stmt(StmtKind::Block, loc);
+            returned(valid->body, c);
+            outer->list().push_back(valid);
+        }
         if (info.wrapper)
             outer->list().push_back(
                 expr_stmt(cast(lib_call(HookId::lib_throw_bad_function_call, {}, loc), void_type), loc)

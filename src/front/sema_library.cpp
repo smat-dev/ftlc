@@ -843,6 +843,18 @@ Expr* Parser::string_method(Expr* s0, StringView name, Vec<Expr*>& args, SrcLoc 
     return comma(pre, r);
 }
 
+Expr* Parser::checked_index(Expr* obj, Expr* arg, int kind, SrcLoc loc) {
+    Expr* pre;
+    Expr* d = once_lvalue(obj, &pre);
+    Var* iv = new_temp(long_type, loc);
+    pre = comma(pre, assign(var_ref(iv, loc), cast(arg, long_type)));
+    Var* ci = new_temp(long_type, loc);
+    Expr* size = kind == 1 ? str_size(d) : vec_size(d);
+    Expr* i = lib_call("__ftl_check_index", {var_ref(iv, loc), cast(size, long_type), int_lit(kind, int_type)}, loc);
+    pre = comma(pre, assign(var_ref(ci, loc), i));
+    return comma(pre, index(d, var_ref(ci, loc), loc));
+}
+
 Expr* Parser::string_method_on(Expr* s, StringView name, Vec<Expr*>& args, SrcLoc loc) {
     if (name == "size" || name == "length") return str_size(s);
     if (name == "empty") return bin(ExprKind::Eq, cmp_type(), str_size(s), int_lit(0, ulong_type));

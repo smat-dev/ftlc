@@ -113,10 +113,10 @@ bool read_small_file(const char* path, F&& space) {
     return want && n == want;
 }
 
-bool read_whole(const char* path, char* to, usize n) {
+bool read_whole(const char* path, char* to, usize n, bool parallel = true) {
     int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return false;
-    usize got = n >= usize{4} << 20 && Ftl::jobs() > 1 && read_blocks(fd, to, n) ? n : 0;
+    usize got = parallel && n >= usize{4} << 20 && Ftl::jobs() > 1 && read_blocks(fd, to, n) ? n : 0;
     for (long k; got < n && (k = read(fd, to + got, n - got)) > 0;) got += usize(k);
     close(fd);
     return got == n;
@@ -159,6 +159,10 @@ String file_id(const String& path, usize* size = nullptr) {
     return std::to_string(st.st_dev) + ':' + std::to_string(st.st_ino);
 }
 bool file_exists(const String& path) { return !file_id(path).empty(); }
+
+bool header_path(StringView path) {
+    return path.ends_with(".h") || path.ends_with(".hpp") || path.ends_with(".hh") || path.ends_with(".hxx");
+}
 
 struct IncludeFiles {
     Vec<String> dirs;
@@ -697,10 +701,7 @@ struct IncludePlan : Ftl::ProgramFiles {
         auto node = [&](u32 f) {
             if (u32& n = node_of[id[f]]; n == ~0u) {
                 n = u32(out.size());
-                usize dot = paths[f].rfind('.');
-                StringView ext = dot == String::npos ? StringView() : StringView(paths[f]).substr(dot);
-                bool header = ext == ".h" || ext == ".hpp" || ext == ".hh" || ext == ".hxx";
-                out.push_back({paths[f], text_of(id_file[id[f]]), header});
+                out.push_back({paths[f], text_of(id_file[id[f]]), header_path(paths[f])});
             }
             return node_of[id[f]];
         };

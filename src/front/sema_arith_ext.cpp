@@ -1213,6 +1213,9 @@ Expr* Parser::cast_full(Expr* e, Type* to, bool expl) {
 }
 
 Expr* Parser::scalar_cast(Expr* e, Type* to) {
+    if (e->kind == ExprKind::Int && e->sym_kind != IR::SymKind::None
+        && (to->is_ptr() || (to->is_integer() && to->size >= 4)))
+        return symbol_lit(e->sym_kind, e->ival, to, e->loc);
     if (e->kind == ExprKind::Int && to->is_integer() && !(e->ty->is_ptr() && e->ty->base->kind == TypeKind::Func))
         return int_lit(wrap_int(e->ival, to), to, e->loc);
     if (e->kind == ExprKind::Int && to->kind == TypeKind::Ptr) return int_lit(e->ival, to, e->loc);

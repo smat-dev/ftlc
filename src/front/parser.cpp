@@ -6,6 +6,8 @@
 namespace Ftl {
 
 Program Parser::run() {
+    prog_.sharded = parse_setup.sharded;
+    if (prog_.sharded && cxx()) has_exc_ = prog_.has_handlers = true;
     if (has_exc_) init_exceptions();
     install_diag_context();
     while (peek().kind != Tok::Eof) {
@@ -147,10 +149,11 @@ Program Parser::run() {
         if (!ls.var->referenced) ls.fn->body->list()[ls.index] = mk_stmt(StmtKind::Empty, ls.var->loc);
     for (auto [g, c] : constinit_later_)
         if (g->referenced) constinit_dynamic(g, c, g->loc);
+    if (prog_.sharded) collect_finalizers();
     wrap_main_for_statics();
     if (Func* f = runtime_func(HookId::rt_tls_init); f && !f->body)
         f->body = mk_stmt(StmtKind::Block, {});
-    if (tls_lazy_ && tls_lazy_->body->list().size() == 1
+    if (!prog_.sharded && tls_lazy_ && tls_lazy_->body->list().size() == 1
         && none_of(prog_.globals, [](const Var* g) { return g && g->tls_undef; })) {
         tls_lazy_->body->list()[0] = mk_stmt(StmtKind::Empty, tls_lazy_->loc);
         tls_flag_->tls = tls_flag_->lazy_guard = false;
@@ -159,6 +162,8 @@ Program Parser::run() {
         tls_flag_->has_init = tls_flag_->is_const = tls_flag_->const_init = tls_flag_->ro_image = true;
         tls_flag_->const_value = 1;
     }
+    if (Func* f = runtime_func(HookId::rt_tls_fini); f && !f->body && prog_.sharded)
+        f->body = mk_stmt(StmtKind::Block, {});
     if (Func* f = runtime_func(HookId::rt_tls_fini); f && !f->body) {
         Override in_fini(fn_, f);
         SrcLoc loc = tls_objs_.empty() ? SrcLoc{} : tls_objs_[0].obj->loc;
@@ -189,13 +194,16 @@ Program Parser::run() {
     }
     for (const char* n : {"program_invocation_name", "program_invocation_short_name"})
         if (const Entry* e = lookup(interner().intern(n)); e && e->kind == EntryKind::Var
-            && static_cast<Var*>(e->p)->referenced && prog_.main) {
+            && static_cast<Var*>(e->p)->referenced && (prog_.main || prog_.sharded)) {
             if (Func* f = runtime_func("__ftl_progname_init")) {
                 Override in_init(fn_, global_init_func());
-                global_init_->body->list().push_back(expr_stmt(call(f, {}, prog_.main->loc), prog_.main->loc));
+                SrcLoc loc = prog_.main ? prog_.main->loc : f->loc;
+                progname_init_ = expr_stmt(call(f, {}, loc), loc);
+                global_init_->body->list().push_back(progname_init_);
             }
             break;
         }
+    if (prog_.sharded) stamp_unit();
     Vec<Stmt*> dtor_regs;
     for (auto [f, dtor, prio] : init_fns_) {
         while (f->link) f = f->link;
@@ -214,8 +222,17 @@ Program Parser::run() {
         else if (Func* ax = runtime_func("atexit"))
             global_init_->body->list().push_back(expr_stmt(call(ax, {func_address(f, f->loc)}, f->loc), f->loc)),
                 dtor_regs.push_back(global_init_->body->list().back());
+        if (prog_.sharded && global_init_->body->list().size() > at) {
+            Stmt* stmt = global_init_->body->list()[at];
+            init_units_[stmt] = f->rare.get().symbol->tu;
+            init_hooks_[stmt] = {f, dtor};
+        }
         if (prio <= 65535 && global_init_->body->list().size() > at) init_prio_code_.push_back({prio, at, at + 1});
     }
+    if (prog_.sharded)
+        for (const auto& pc : init_prio_code_)
+            for (usize i = pc.begin; i < pc.end; ++i)
+                init_priorities_[global_init_->body->list()[i]] = pc.prio;
     if (!init_prio_code_.empty()) {
         std::ranges::stable_sort(init_prio_code_, {}, &PrioCode::prio);
         Vec<Stmt*>& list = global_init_->body->list();
@@ -231,15 +248,25 @@ Program Parser::run() {
     finish_gates();
     if (!fp_cast_sites_.empty()) [[unlikely]]
         warn_fp_casts();
-    if (global_init_ && !global_init_->body->list().empty() && prog_.main) {
+    // Keep the call after static-exit registration even if all the work
+    // comes from other inputs. The linker replaces the callee's body.
+    if (prog_.sharded && prog_.main) global_init_func();
+    if (global_init_ && (prog_.sharded || !global_init_->body->list().empty()) && prog_.main) {
         Stmt* b = mk_stmt(StmtKind::Block, prog_.main->loc);
         Stmt* init = expr_stmt(call(global_init_, {}, prog_.main->loc), prog_.main->loc);
         if (prog_.main == statics_main_) {
             Vec<Stmt*>& l = prog_.main->body->list();
-            for (Stmt* x : global_init_->body->list())
-                if (contains(dtor_regs, x)) b->list().push_back(x);
-            erase_if(global_init_->body->list(), [&](Stmt* x) { return contains(dtor_regs, x); });
-            for (Stmt* x : {l[0], init, l[1]}) b->list().push_back(x);
+            if (prog_.sharded) {
+                statics_reg_ = l[0];
+                global_init_->body->list().push_back(statics_reg_);
+            } else {
+                for (Stmt* x : global_init_->body->list())
+                    if (contains(dtor_regs, x)) b->list().push_back(x);
+                erase_if(global_init_->body->list(), [&](Stmt* x) { return contains(dtor_regs, x); });
+                b->list().push_back(l[0]);
+            }
+            b->list().push_back(init);
+            b->list().push_back(l[1]);
         } else b->list() = {init, prog_.main->body};
         prog_.main->body = b;
     }
@@ -255,6 +282,10 @@ Program Parser::run() {
     prog_.vec_grow[1] = hook(HookId::rt_vec_grow);
     if (view_on_) prog_.view = build_view();
     prog_.fn_ids = first_func_id + i64(func_by_id_.size()) - 1;
+    if (prog_.sharded) {
+        prog_.needs_unity |= user_malloc_ || alloc_ops_ || !alias_to_.empty() || !asm_same_func_.empty() || !mfp_bases_.empty();
+        if (!prog_.needs_unity) finish_symbols();
+    }
     return std::move(prog_);
 }
 
@@ -1588,7 +1619,6 @@ void Parser::end_translation_unit() {
     finish_noproto_calls(false);
     bool group_end = unit_langs_ ? lang_at(pos_ - 1) != lang_at(pos_) || !lang_at(pos_ - 1) : !cxx();
     if (group_end) header_statics_.clear();
-    else unit_header_statics();
     if (group_end) {
         tu_local_.insert(tu_local_.end(), group_local_.begin(), group_local_.end());
         tu_tags_.insert(tu_tags_.end(), group_tags_.begin(), group_tags_.end());
@@ -1645,12 +1675,34 @@ void Parser::end_translation_unit() {
     }
     tu_enums_.clear();
     tu_unit_defs_built_ = false;
+    if (prog_.sharded) {
+        stamp_unit();
+        function_ord_ = global_ord_ = 0;
+    }
+    // Give the next TU its own storage and uncompleted header declarations.
+    if (!group_end) {
+        unit_header_statics();
+        for (auto [name, def, decl] : header_forwards_)
+            for (auto& e : table_[name]) {
+                if (e.kind != EntryKind::Func || e.ns != def->ns) continue;
+                Func* head = static_cast<Func*>(e.p);
+                for (Func** slot = &head; *slot; slot = &(*slot)->next_overload)
+                    if (*slot == def) {
+                        decl->next_overload = def->next_overload;
+                        *slot = decl;
+                        e.p = head;
+                        prog_.funcs.push_back(decl);
+                        break;
+                    }
+            }
+    }
+    header_forwards_.clear();
     ++tu_count_;
     tu_start_ = pos_;
     for (usize k = 1; k < nss_.size(); ++k)
         if (nss_[k].sym == 0 && (!nss_[k].header || group_end)) {
-            nss_[k].sym =
-                interner().intern("(tu" + std::to_string(tu_count_) + "-anonymous" + std::to_string(k) + ")");
+            u32 unit = prog_.sharded ? global_tu(tu_count_ - 1) : u32(tu_count_);
+            nss_[k].sym = interner().intern("(tu" + std::to_string(unit) + "-anonymous" + std::to_string(k) + ")");
             nss_[k].inl = false;
         }
     forget_all_lookups();
@@ -1845,6 +1897,11 @@ void Parser::unit_header_statics() {
         if (i == 0) continue;
         Var* c = new_var(sym, v->ty);
         *c = *v;
+        if (auto* info = v->rare.get().symbol) {
+            auto* copy = c->rare.own().symbol = arena().make<IR::LinkInfo>();
+            copy->linkage = info->linkage;
+            copy->key = info->key;
+        }
         c->id = -1;
         c->referenced = c->addr_taken = false;
         prog_.globals.push_back(c);

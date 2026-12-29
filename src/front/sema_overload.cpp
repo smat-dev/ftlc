@@ -381,12 +381,14 @@ static u64 signature_digest(const Type* fty) {
 
 ParamCv Parser::param_cv(Type* fty, ListRef<Var*> params) {
     ParamCv pcv;
-    pcv.resize(cxx() && params.size() == fty->params.size() ? params.size() : 0);
+    // A declaration through a function typedef has types but no parameter variables.
+    pcv.resize(cxx() ? fty->params.size() : 0);
     for (usize i = 0; i < pcv.size(); ++i) {
         Type* pt = fty->params[i];
         bool r = pt->kind == TypeKind::Ref && !pt->copy_in;
-        u8 c = params[i]->cv & (r ? Var::obj_const : pt->kind == TypeKind::Ptr ? Var::pointee_const : 0);
-        if (params[i]->name != sym_ret_ && pt->kind == TypeKind::Ptr && !pt->mem_of && (Types::pointee_cv(pt) & Type::cv_const))
+        Var* v = params.size() == pcv.size() ? params[i] : nullptr;
+        u8 c = v ? v->cv & (r ? Var::obj_const : pt->kind == TypeKind::Ptr ? Var::pointee_const : 0) : 0;
+        if ((!v || v->name != sym_ret_) && pt->kind == TypeKind::Ptr && !pt->mem_of && (Types::pointee_cv(pt) & Type::cv_const))
             c |= Var::pointee_const;
         if (r && ((pt->pcv | pt->base->cv) & Type::cv_const)) c |= Var::obj_const;
         if (r && ((pt->pcv | pt->base->cv) & Type::cv_volatile)) c |= Var::obj_vol;
@@ -552,6 +554,27 @@ Func* Parser::declare_func_impl(u32 name, Type* ty, SrcLoc loc, Vec<Var*>& param
         t.params.erase(t.params.begin(), t.params.begin() + (f->hidden - hidden));
         return same_signature(&t, ty);
     };
+    // A source definition may complete a declaration in this TU's
+    // unnamed header namespace without adding source names to that scope.
+    if (!e && cur_ns_ && !nss_[cur_ns_].sym && !nss_[cur_ns_].header && !depth()) {
+        u32 h = 0;
+        for (u32 k = 1; k < nss_.size() && !h; ++k)
+            if (!nss_[k].sym && nss_[k].parent == nss_[cur_ns_].parent && nss_[k].header)
+                h = k;
+        if (h)
+            if (const Entry* decl = lookup_in(h, name, false); decl && decl->kind == EntryKind::Func)
+                for (Func* f = static_cast<Func*>(decl->p); f; f = f->next_overload)
+                    if (!f->body && !f->lazy && same_redecl_signature(f) && !cv_differs(f)) {
+                        if (none_of(header_forwards_, [&](const HeaderForward& h) { return h.definition == f; })) {
+                            auto* next = arena().make<Func>(*f);
+                            next->rare.own().symbol = nullptr;
+                            next->referenced = next->queued = false;
+                            next->used_from = next->queued_by = nullptr;
+                            header_forwards_.push_back({name, f, next});
+                        }
+                        return set_defaults(f, params), f;
+                    }
+    }
     auto make = [&]() {
         Func* f = arena().make<Func>();
         f->name = ns_mangle(name);
@@ -852,7 +875,7 @@ bool Parser::qual_converts(Type* from, Type* to) {
                         || from->mem_of || to->mem_of))
             return same_type(from, to);
         u8 fcv = member ? from->base->cv : Types::pointee_cv(from), tcv = member ? to->base->cv : Types::pointee_cv(to);
-        if (fcv & ~tcv) return false;
+        if (from->base->atomic != to->base->atomic || (fcv & ~tcv)) return false;
         if (fcv != tcv && !above_const) return false;
         above_const = above_const && (tcv & Type::cv_const);
         from = from->base, to = to->base;

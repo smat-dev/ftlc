@@ -41,6 +41,8 @@ Expr* Parser::int_lit(i64 v, Type* ty, SrcLoc loc) {
         if (ty && ty->kind == TypeKind::Ptr) v = u32(v);
     Expr* e = mk(ExprKind::Int, ty, loc);
     e->ival = v;
+    if (prog_.sharded && ty && ty->is_ptr() && ty->base->kind == TypeKind::Func && func_of_id(v))
+        e->sym_kind = IR::SymKind::FuncPtr;
     return e;
 }
 
@@ -835,7 +837,8 @@ bool Parser::same_type(Type* a, Type* b) {
     } else if (a->mem_of && a->kind != TypeKind::Ptr && !same_type_cv(a->base, b->base)) {
         return false;
     }
-    if (a->kind == TypeKind::Ptr) return a->nullp == b->nullp && same_type(a->base, b->base);
+    if (a->kind == TypeKind::Ptr)
+        return a->nullp == b->nullp && a->base->atomic == b->base->atomic && same_type(a->base, b->base);
     if (a->kind == TypeKind::Struct)
         return a->sd == b->sd || (a->is_vector() && b->is_vector() && same_type(a->base, b->base))
             || (a->is_string() && b->is_string());
@@ -2114,19 +2117,20 @@ Expr* Parser::call_member_template(const Vec<TemplateDef*>& tds, const Vec<TArg>
 }
 
 Expr* Parser::static_member_template_ref(const Vec<TemplateDef*>& tds, const Vec<TArg>& bound, SrcLoc loc) {
-    for (TemplateDef* td : tds) {
-        bool pack = !td->params.empty() && td->params.back().is_pack;
-        if (!td->is_static || (bound.size() > td->params.size() && !pack)) continue;
-        Vec<TArg> targs = bound;
-        Func* fi = nullptr;
-        auto inst = [&] {
-            if (targs.size() < td->params.size() || pack) targs = template_args(td, targs);
-            return (fi = instantiate_func(td, targs)) != nullptr;
-        };
-        if (tds.size() > 1 ? !softly(inst) : !inst()) continue;
-        return fn_ref(fi, loc);
+    Vec<TemplateDef*> candidates;
+    for (TemplateDef* td : tds)
+        if (td->is_static && (bound.size() <= td->params.size()
+            || (!td->params.empty() && td->params.back().is_pack))) candidates.push_back(td);
+    if (candidates.empty()) return nullptr;
+    if (candidates.size() == 1) {
+        TemplateDef* td = candidates.front();
+        if (bound.size() >= td->params.size() || td->params[bound.size()].dflt_pos || td->params[bound.size()].is_pack)
+            if (Func* f = instantiate_func(td, template_args(td, bound))) return fn_ref(f, loc);
     }
-    return nullptr;
+    // Resolve the complete overload set once the target signature is known.
+    Expr* r = template_ref(std::move(candidates), loc);
+    template_ref_args_[r->fn] = bound;
+    return r;
 }
 
 bool Parser::restrict_param(const Type* pt, u32 name, u32 dflt) const {
