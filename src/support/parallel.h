@@ -62,6 +62,29 @@ extern thread_local jmp_buf* worker_fatal_jmp;
 [[noreturn]] void worker_fatal(const SrcLoc* loc, const char* msg);
 void report_worker_fatal();
 
+inline void cpu_pause() {
+#if defined(__aarch64__) && !defined(__FTLC__)
+    __asm__ __volatile__("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#endif
+}
+
+template <class F>
+inline bool catch_worker_fatal_bool(F&& fn) {
+    jmp_buf* outer = worker_fatal_jmp;
+    jmp_buf here;
+    volatile bool err = false;
+    u32 n_undo = undo_log.n;
+    if (setjmp(here)) err = true, undo_log.replay(n_undo);
+    else {
+        worker_fatal_jmp = &here;
+        fn();
+    }
+    worker_fatal_jmp = outer;
+    return err;
+}
+
 void prefault(void* p, usize bytes);
 class SmallPages {
    public:

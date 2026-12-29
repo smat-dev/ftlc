@@ -310,6 +310,9 @@ static bool may_copy_body(const Function& g) {
     return !(g.attrs & FnAttr::NoInline);
 }
 static bool inlining_callee(const Function* g) {
+    // lower_builtin_calls can synthesize calls to __ftl_fd_write during cleanup;
+    // it pins its frame via syscall anyway and must not become a late DAG edge.
+    if (g->is_runtime && g->name == "__ftl_fd_write") return false;
     return may_copy_body(*g) && (!never_returns(g) || g->always_inline);
 }
 static bool inlining_edge(const Inst* call, const Function* caller = nullptr) {
@@ -332,9 +335,9 @@ static bool shared_edge(const Inst* call) {
 
 class CallLists {
    public:
-    explicit CallLists(Module& m) : lists_(m.funcs.size()) {
+    explicit CallLists(Module& m) : profiled_(m.profiled), lists_(m.funcs.size()) {
         const Vec<Function*>& funcs = m.funcs;
-        const bool profiled = m.profiled;
+        const bool profiled = profiled_;
         for (usize k = 0; k < funcs.size(); ++k) pos_.emplace(funcs[k], u32(k));
         for_each_function(m, funcs, [&](Function& f, usize k) {
             check_calls(f);
@@ -342,9 +345,10 @@ class CallLists {
                 if (inlining_edge(i) || (profiled && shared_edge(i))) lists_[k].push_back(i->callee);
         });
     }
-    CallLists(Module& m, Vec<Vec<Function*>>&& every) : lists_(m.funcs.size()), every_(std::move(every)) {
+    CallLists(Module& m, Vec<Vec<Function*>>&& every)
+        : profiled_(m.profiled), lists_(m.funcs.size()), every_(std::move(every)) {
         const Vec<Function*>& funcs = m.funcs;
-        const bool profiled = m.profiled;
+        const bool profiled = profiled_;
         for (usize k = 0; k < funcs.size(); ++k) pos_.emplace(funcs[k], u32(k));
         for_each_function(m, funcs, [&](Function&, usize k) {
             for (Function* g : every_[k])
@@ -366,12 +370,13 @@ class CallLists {
     }
 
    private:
-    static Vec<Function*> scan(const Function* f) {
+    Vec<Function*> scan(const Function* f) const {
         Vec<Function*> out;
         for (Inst* i : insts_of(*f))
-            if (i->op == Op::Call && inlining_edge(i)) out.push_back(i->callee);
+            if (i->op == Op::Call && (inlining_edge(i) || (profiled_ && shared_edge(i)))) out.push_back(i->callee);
         return out;
     }
+    bool profiled_ = false;
     UnorderedMap<const Function*, u32> pos_;
     Vec<Vec<Function*>> lists_, every_;
     UnorderedMap<const Function*, Vec<Function*>> extra_;
@@ -1525,8 +1530,22 @@ bool target_mismatch(const Function& g, const Function& f) {
 }
 void collect_inline_notes(bool on) { inline_notes_on = on; }
 Vec<InlineNote> take_inline_notes() {
-    Guard lock(inline_notes_mu);
-    return std::move(inline_notes);
+    Vec<InlineNote> out;
+    {
+        Guard lock(inline_notes_mu);
+        out = std::move(inline_notes);
+    }
+    std::sort(out.begin(), out.end(), [](const InlineNote& a, const InlineNote& b) {
+        if (a.caller != b.caller) return a.caller < b.caller;
+        if (a.callee != b.callee) return a.callee < b.callee;
+        if (a.size != b.size) return a.size < b.size;
+        if (a.limit != b.limit) return a.limit < b.limit;
+        StringView wa = a.why ? StringView(a.why) : StringView();
+        StringView wb = b.why ? StringView(b.why) : StringView();
+        if (wa != wb) return wa < wb;
+        return a.via < b.via;
+    });
+    return out;
 }
 
 u8 scan_calls(const Function& f, Vec<Function*>& callees, u8& vector_insts) {
@@ -1649,6 +1668,340 @@ static Pair<u64, u64> profile_thresholds(const Module& m) {
         sum += spent[k];
     }
     return {hot, cold};
+}
+
+namespace {
+
+class InlineDagQueue {
+   public:
+    static constexpr usize block = 256, max_blocks = 4096;
+    static constexpr u32 no_scc = ~u32{0};
+
+    explicit InlineDagQueue(bool threaded, const Vec<u32>* init_ready = nullptr, const Vec<u64>* cp = nullptr,
+                            usize total_sccs = 0)
+        : threaded_(threaded),
+          init_ready_(init_ready),
+          cp_(cp),
+          remaining_(total_sccs) {
+        if (threaded_) batches_.reserve(64);
+    }
+
+    bool has_failed() const { return failed_.load(std::memory_order_acquire); }
+
+    void mark_failed() {
+        failed_.store(true, std::memory_order_seq_cst);
+        Guard lock(mu_);
+        cv_.notify_all();
+        done_cv_.notify_all();
+    }
+
+    // Stack-resident parallel index loop over [0, count) for large split SCCs.
+    template <class F>
+    void for_each(usize count, F&& fn) {
+        if (!count || has_failed()) return;
+        if (!threaded_ || count == 1) {
+            for (usize k = 0; k < count && !has_failed(); ++k)
+                if (catch_worker_fatal_bool([&] { fn(k); })) mark_failed();
+            return;
+        }
+        auto thunk = [](void* c, usize k) { (*static_cast<std::remove_reference_t<F>*>(c))(k); };
+        Batch batch{thunk, const_cast<void*>(static_cast<const void*>(&fn)), count};
+        struct Cleanup {
+            InlineDagQueue* q;
+            Batch* b;
+            bool registered = false;
+            ~Cleanup() {
+                if (!registered) return;
+                q->close_batch(*b);
+                {
+                    Guard lock(q->mu_);
+                    auto it = std::find(q->batches_.begin(), q->batches_.end(), b);
+                    if (it != q->batches_.end()) q->batches_.erase(it);
+                }
+                if (b->active.load(std::memory_order_acquire) != 0) {
+                    std::unique_lock<Mutex> lock(q->mu_);
+                    q->waiting_.fetch_add(1, std::memory_order_seq_cst);
+                    q->done_cv_.wait(lock, [&] { return b->active.load(std::memory_order_seq_cst) == 0; });
+                    q->waiting_.fetch_sub(1, std::memory_order_relaxed);
+                }
+            }
+        } cleanup{this, &batch};
+        {
+            Guard lock(mu_);
+            if (has_failed()) return;
+            batches_.push_back(&batch);
+            cleanup.registered = true;
+            open_batches_.fetch_add(1, std::memory_order_release);
+            if (sleeping_) cv_.notify_all();
+            if (waiting_.load(std::memory_order_seq_cst)) done_cv_.notify_all();
+        }
+        drain_batch(batch);
+    }
+
+    DeferredTask* defer(decltype(DeferredTask::fn) fn) {
+        if (has_failed()) return nullptr;
+        if (!threaded_) {
+            if (catch_worker_fatal_bool(fn)) mark_failed();
+            return nullptr;
+        }
+        std::unique_lock<Mutex> lock(mu_);
+        if (has_failed()) return nullptr;
+        usize i = sub_pub_.load(std::memory_order_relaxed);
+        if (i / block >= max_blocks) {
+            lock.unlock();
+            if (catch_worker_fatal_bool(fn)) mark_failed();
+            return nullptr;
+        }
+        if (!blocks_) blocks_.reset(new std::unique_ptr<DeferredTask[]>[max_blocks]);
+        if (!blocks_[i / block]) blocks_[i / block].reset(new DeferredTask[block]);
+        DeferredTask* t = &blocks_[i / block][i % block];
+        t->fn = std::move(fn);
+        t->state.store(0, std::memory_order_relaxed);
+        sub_pub_.store(i + 1, std::memory_order_release);
+        if (sleeping_) cv_.notify_one();
+        if (waiting_.load(std::memory_order_seq_cst)) done_cv_.notify_all();
+        return t;
+    }
+
+    void wait(DeferredTask* t) {
+        if (!t || t->state.load(std::memory_order_acquire) == 2) return;
+        u8 queued = 0;
+        if (has_failed()) {
+            if (t->state.compare_exchange_strong(queued, 2, std::memory_order_seq_cst)) return;
+        } else if (t->state.compare_exchange_strong(queued, 1, std::memory_order_acquire)) {
+            return run_task(*t);
+        }
+        // Claimed task (state == 1) must reach state 2 before returning so captured locals stay alive.
+        while (t->state.load(std::memory_order_acquire) != 2) {
+            if (take_work()) continue;
+            for (int k = 0; k < 2000; ++k) {
+                if (t->state.load(std::memory_order_acquire) == 2) return;
+                if (has_subwork()) break;
+                cpu_pause();
+            }
+            if (t->state.load(std::memory_order_acquire) == 2) return;
+            if (has_subwork()) continue;
+            std::unique_lock<Mutex> lock(mu_);
+            waiting_.fetch_add(1, std::memory_order_seq_cst);
+            done_cv_.wait(lock, [&] { return t->state.load(std::memory_order_seq_cst) == 2 || has_subwork(); });
+            waiting_.fetch_sub(1, std::memory_order_relaxed);
+        }
+    }
+
+    // Push unlocked callers except an optional local hand-off candidate returned in handoff.
+    void push_ready(const Vec<u32>& unlocked, u32& handoff) {
+        handoff = no_scc;
+        if (unlocked.empty() || has_failed()) return;
+        usize best_i = 0;
+        for (usize i = 1; i < unlocked.size(); ++i)
+            if (higher_cp(unlocked[i], unlocked[best_i])) best_i = i;
+        u32 best = unlocked[best_i];
+        bool can_handoff = !has_subwork();
+        if (can_handoff) {
+            u32 top = ready_top_scc_.load(std::memory_order_acquire);
+            if (top != no_scc && higher_cp(top, best)) can_handoff = false;
+            usize ii = init_next_.load(std::memory_order_relaxed);
+            if (can_handoff && ii < init_ready_->size() && higher_cp((*init_ready_)[ii], best)) can_handoff = false;
+        }
+        if (can_handoff) {
+            handoff = best;
+            if (unlocked.size() == 1) return;
+        }
+        Guard lock(mu_);
+        auto cmp = [&](u32 a, u32 b) { return higher_cp(b, a); };
+        usize pushed = 0;
+        for (usize i = 0; i < unlocked.size(); ++i) {
+            if (can_handoff && i == best_i) continue;
+            ready_heap_.push_back(unlocked[i]);
+            std::push_heap(ready_heap_.begin(), ready_heap_.end(), cmp);
+            ++pushed;
+        }
+        if (pushed) {
+            ready_top_scc_.store(ready_heap_.front(), std::memory_order_release);
+            if (sleeping_) {
+                if (pushed == 1) cv_.notify_one();
+                else cv_.notify_all();
+            }
+        }
+    }
+
+    void scc_done() {
+        if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            Guard lock(mu_);
+            cv_.notify_all();
+        }
+    }
+
+    bool next_scc(u32& out) {
+        bool spun = false;
+        for (;;) {
+            if (take_work()) {
+                spun = false;
+                continue;
+            }
+            if (has_failed()) return false;
+            usize ii = init_next_.load(std::memory_order_relaxed);
+            bool have_init = ii < init_ready_->size();
+            u32 top = ready_top_scc_.load(std::memory_order_acquire);
+            if (top != no_scc && (!have_init || higher_cp(top, (*init_ready_)[ii]))) {
+                Guard lock(mu_);
+                if (!ready_heap_.empty()) {
+                    auto cmp = [&](u32 a, u32 b) { return higher_cp(b, a); };
+                    std::pop_heap(ready_heap_.begin(), ready_heap_.end(), cmp);
+                    out = ready_heap_.back();
+                    ready_heap_.pop_back();
+                    ready_top_scc_.store(ready_heap_.empty() ? no_scc : ready_heap_.front(), std::memory_order_release);
+                    return true;
+                }
+            }
+            if (have_init) {
+                usize k = init_next_.fetch_add(1, std::memory_order_relaxed);
+                if (k < init_ready_->size()) {
+                    out = (*init_ready_)[k];
+                    return true;
+                }
+            }
+            if (ready_top_scc_.load(std::memory_order_acquire) != no_scc || has_subwork()) continue;
+            if (remaining_.load(std::memory_order_acquire) == 0) return false;
+            if (!spun && spinning_.fetch_add(1, std::memory_order_acq_rel) < 2) {
+                spun = true;
+                for (int k = 0; k < 2000; ++k) {
+                    if (has_subwork() || ready_top_scc_.load(std::memory_order_acquire) != no_scc
+                        || remaining_.load(std::memory_order_acquire) == 0 || has_failed())
+                        break;
+                    cpu_pause();
+                }
+                spinning_.fetch_sub(1, std::memory_order_acq_rel);
+                continue;
+            }
+            if (!spun) spinning_.fetch_sub(1, std::memory_order_acq_rel);
+            std::unique_lock<Mutex> lock(mu_);
+            ++sleeping_;
+            cv_.wait(lock, [&] {
+                return remaining_.load(std::memory_order_acquire) == 0 || has_failed() || has_subwork()
+                    || init_next_.load(std::memory_order_relaxed) < init_ready_->size() || !ready_heap_.empty();
+            });
+            --sleeping_;
+            spun = false;
+        }
+    }
+
+   private:
+    struct Batch {
+        void (*fn)(void*, usize);
+        void* ctx;
+        usize count;
+        alignas(64) Atomic<usize> next{0};
+        alignas(64) Atomic<usize> active{0};
+        Atomic<bool> closed{false};
+    };
+
+    bool higher_cp(u32 a, u32 b) const {
+        const Vec<u64>& cp = *cp_;
+        return cp[a] != cp[b] ? cp[a] > cp[b] : a < b;
+    }
+
+    void close_batch(Batch& b) {
+        if (!b.closed.exchange(true, std::memory_order_acq_rel))
+            open_batches_.fetch_sub(1, std::memory_order_release);
+    }
+
+    bool has_subwork() const {
+        return !has_failed()
+            && (open_batches_.load(std::memory_order_acquire) > 0
+                || sub_next_.load(std::memory_order_acquire) < sub_pub_.load(std::memory_order_acquire));
+    }
+
+    void drain_batch(Batch& b) {
+        while (!has_failed()) {
+            usize k = b.next.fetch_add(1, std::memory_order_relaxed);
+            if (k >= b.count) break;
+            if (k + 1 == b.count) close_batch(b);
+            if (catch_worker_fatal_bool([&] { b.fn(b.ctx, k); })) mark_failed();
+        }
+    }
+
+    bool take_work() {
+        if (has_failed()) return false;
+        if (open_batches_.load(std::memory_order_acquire) > 0) {
+            Batch* b = nullptr;
+            {
+                Guard lock(mu_);
+                for (Batch* cand : batches_)
+                    if (!cand->closed.load(std::memory_order_relaxed)
+                        && cand->next.load(std::memory_order_relaxed) < cand->count) {
+                        b = cand;
+                        b->active.fetch_add(1, std::memory_order_acq_rel);
+                        break;
+                    }
+            }
+            if (b) {
+                struct Release {
+                    InlineDagQueue* q;
+                    Batch* b;
+                    ~Release() {
+                        if (b->active.fetch_sub(1, std::memory_order_seq_cst) == 1
+                            && q->waiting_.load(std::memory_order_seq_cst)) {
+                            Guard lock(q->mu_);
+                            q->done_cv_.notify_all();
+                        }
+                    }
+                } release{this, b};
+                drain_batch(*b);
+                return true;
+            }
+        }
+        usize i = sub_next_.load(std::memory_order_acquire);
+        if (i >= sub_pub_.load(std::memory_order_acquire)) return false;
+        if (!sub_next_.compare_exchange_weak(i, i + 1, std::memory_order_acq_rel)) return true;
+        if (has_failed()) return false;
+        DeferredTask& t = blocks_[i / block][i % block];
+        u8 queued = 0;
+        if (t.state.compare_exchange_strong(queued, 1, std::memory_order_acquire)) run_task(t);
+        return true;
+    }
+
+    void run_task(DeferredTask& t) {
+        bool err = false;
+        struct Finish {
+            InlineDagQueue* q;
+            DeferredTask* t;
+            bool* err;
+            bool completed = false;
+            ~Finish() {
+                bool failed = *err || !completed;
+                if (failed) q->failed_.store(true, std::memory_order_seq_cst);
+                t->state.store(2, std::memory_order_seq_cst);
+                if (q->waiting_.load(std::memory_order_seq_cst) || failed) {
+                    Guard lock(q->mu_);
+                    q->done_cv_.notify_all();
+                    if (failed) q->cv_.notify_all();
+                }
+            }
+        } finish{this, &t, &err};
+        err = catch_worker_fatal_bool(t.fn);
+        finish.completed = true;
+    }
+
+    bool threaded_;
+    const Vec<u32>* init_ready_;
+    const Vec<u64>* cp_;
+    alignas(64) Atomic<usize> init_next_{0};
+    alignas(64) Atomic<usize> remaining_{0};
+    alignas(64) Atomic<usize> sub_next_{0};
+    alignas(64) Atomic<usize> sub_pub_{0};
+    alignas(64) Atomic<u32> ready_top_scc_{no_scc};
+    Atomic<usize> open_batches_{0};
+    Atomic<usize> waiting_{0}, spinning_{0};
+    Atomic<bool> failed_{false};
+    alignas(64) Mutex mu_;
+    std::condition_variable cv_, done_cv_;
+    usize sleeping_ = 0;
+    Vec<u32> ready_heap_;
+    Vec<Batch*> batches_;
+    std::unique_ptr<std::unique_ptr<DeferredTask[]>[]> blocks_;
+};
+
 }
 
 bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
@@ -1911,6 +2264,7 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
     };
     UnorderedSet<const Inst*> late_calls;
     Mutex late_mu;
+    u32 strlen_size = 0;
     auto finish_function = [&](Function* f, bool leaf_flags = true) {
         number_blocks(*f);
         usize k = id(f);
@@ -1922,7 +2276,7 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                 for (const Inst* i : insts_of(*f))
                     if (i->op == Op::Call && is_strlen(i->callee) && i->ops.size() == 1
                         && i->ops[0]->op == Op::Arg)
-                        extra += size_of[id(i->callee)];
+                        extra += strlen_size;
             return extra;
         };
         size_of[k] = code_size(*f, !vector_only) + kept_strlen() + f->late_size;
@@ -1949,12 +2303,20 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
     Function* strlen_fn = nullptr;
     if (!vector_only)
         for (Function* f : all)
-            if (is_strlen(f)) finish_function(strlen_fn = f, false);
+            if (is_strlen(f)) finish_function(strlen_fn = f, false), strlen_size = size_of[id(strlen_fn)];
     for_each_function(m, all, [&](Function& f, usize k) {
         if ((!vector_only || intrinsic[k] || forced(&f)) && &f != strlen_fn) finish_function(&f, false);
         if (u32 p = calls.position(&f); p != ~u32{0})
             for (Function* g : calls.of_listed(p)) callee_ids[k].push_back(u32(id(g)));
     });
+    Vec<u32> init_size_of;
+    Vec<u8> init_zmm, init_empty;
+    if (inline_notes_on && !vector_only) {
+        init_size_of = size_of;
+        init_zmm = zmm;
+        init_empty.assign(n + 1, 1);
+        for (usize k = 0; k < n; ++k) init_empty[k] = all[k]->blocks.empty();
+    }
     for (usize k = 0; k < n; ++k)
         if (calls.position(all[k]) == ~u32{0})
             for (Function* g : calls.of(all[k])) callee_ids[k].push_back(u32(id(g)));
@@ -1976,18 +2338,6 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
         for (u32 g : callee_ids[f0])
             if (g == f0) recursive[g] = 1;
     }
-    Vec<u32> level(sccs.size(), 0), scc_of(n + 1, 0);
-    u32 levels = 0;
-    for (usize s = 0, k = 0; s < sccs.size(); k += sccs[s].size(), ++s) {
-        for (usize j = 0; j < sccs[s].size(); ++j) scc_of[k + j] = u32(s);
-        for (usize j = 0; j < sccs[s].size(); ++j)
-            for (u32 g : callee_ids[k + j])
-                if (scc_of[g] != s && g < n) level[s] = max(level[s], level[scc_of[g]] + 1);
-        levels = max(levels, level[s] + 1);
-    }
-    Vec<UnorderedMap<u32, i32>> site_delta(sccs.size());
-    UnorderedMap<u32, i64> dead_sites;
-    Vec<Vec<u32>> dead_delta(sccs.size());
     Vec<u8> scc_changed(sccs.size(), 0);
     auto calls_itself = [](const Function* g) {
         return any_inst(*g, [g](const Inst* i) { return i->op == Op::Call && i->callee == g; });
@@ -2037,7 +2387,7 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
         }
         return entry;
     };
-    auto process = [&](usize s, TaskQueue& helpers) {
+    auto process = [&](usize s, InlineDagQueue& helpers) {
         const Vec<Function*>& scc = sccs[s];
         if (!vector_only)
             for (Function* f : scc) compute_float_leaf(f);
@@ -2047,8 +2397,13 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
         bool members = !vector_only && scc.size() > 1 && !split;
         if (scc.size() > 1)
             for (Function* g : scc) member_pos.emplace(g, u32(member_pos.size()));
+        Vec<u8> self_calls(members || split ? scc.size() : 0, 0);
+        if (split) helpers.for_each(scc.size(), [&](usize k) { self_calls[k] = calls_itself(scc[k]); });
+        else
+            for (usize k = 0; k < self_calls.size(); ++k) self_calls[k] = calls_itself(scc[k]);
+        if (helpers.has_failed()) return;
         if (members)
-            for (Function* g : scc) member_size.push_back(calls_itself(g) ? 0 : size_of[id(g)]);
+            for (usize k = 0; k < scc.size(); ++k) member_size.push_back(self_calls[k] ? 0 : size_of[id(scc[k])]);
         Vec<DeferredTask*> cleanups(members ? scc.size() : 0, nullptr);
         Function* flat = members ? flat_entry(scc, member_pos) : nullptr;
         Vec<u8> member_intrinsic((vector_only || split) && scc.size() > 1 ? scc.size() : 0, 0);
@@ -2056,7 +2411,7 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
         for (usize k = 0; k < member_wrap.size(); ++k) {
             const Function* g = scc[k];
             u32 sz = size_of[id(g)];
-            if (sz == 0 || sz > max(scc_wrapper_limit, scc_always_limit) || calls_itself(g)) continue;
+            if (sz == 0 || sz > max(scc_wrapper_limit, scc_always_limit) || self_calls[k]) continue;
             if (g->always_inline && sz <= scc_always_limit) member_wrap[k] = 1;
             else if (sz <= scc_wrapper_limit) {
                 usize ncalls = 0;
@@ -2067,26 +2422,26 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
         Vec<u8> late(split ? scc.size() : 0, 0);
         for (usize k = 0; k < late.size(); ++k)
             if (u32 sz = size_of[id(scc[k])]; member_wrap[k]) late[k] = 5;
-            else if (!calls_itself(scc[k]) && sz <= single_site_limit)
+            else if (!self_calls[k] && sz <= single_site_limit)
                 late[k] = 1 + (sz <= member_few_limit) + (sz <= inline_limit) + (sz <= cold_inline_cost);
-        UnorderedMap<u32, i32>& scc_delta = site_delta[s];
-        Vec<u32>& scc_dead = dead_delta[s];
-        auto sites = [&](Function* g) {
-            usize k = id(g);
-            auto it = scc_delta.find(u32(k));
-            return i64(call_sites[k]) + (it == scc_delta.end() ? 0 : it->second);
-        };
-        auto live_sites = [&](Function* g) {
-            usize k = id(g);
-            auto it = dead_sites.find(u32(k));
-            return sites(g) - (it == dead_sites.end() ? 0 : it->second) - std::count(scc_dead.begin(), scc_dead.end(), u32(k));
-        };
-        Vec<u32> member_dead;
-        UnorderedSet<const Function*> members_gone;
-        auto member_live_sites = [&](Function* g) {
-            return live_sites(g) - std::count(member_dead.begin(), member_dead.end(), u32(id(g)));
-        };
-        auto process_member = [&](Function* f, UnorderedMap<u32, i32>& delta, u8& any_change) {
+        UnorderedMap<u32, i32> scc_delta;
+        Vec<u32> scc_dead;
+        Vec<u32> scc_member_dead;
+        UnorderedSet<const Function*> scc_members_gone;
+        auto process_member = [&](Function* f, UnorderedMap<u32, i32>& delta, Vec<u32>& dead,
+                                  Vec<u32>& member_dead, UnorderedSet<const Function*>& members_gone, u8& any_change) {
+            auto sites = [&](Function* g) {
+                usize k = id(g);
+                auto it = delta.find(u32(k));
+                return i64(call_sites[k]) + (it == delta.end() ? 0 : it->second);
+            };
+            auto live_sites = [&](Function* g) {
+                usize k = id(g);
+                return sites(g) - std::count(dead.begin(), dead.end(), u32(k));
+            };
+            auto member_live_sites = [&](Function* g) {
+                return live_sites(g) - std::count(member_dead.begin(), member_dead.end(), u32(id(g)));
+            };
             if (vector_only) {
                 bool any_vector = false, any_forced = false;
                 for (u32 g : callee_ids[id(f)])
@@ -2135,7 +2490,7 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                     calls.push_back(i);
                     if (!vector_only
                         && (i->callee->declared_inline || i->callee->in_class || float_leaf[id(i->callee)]
-                            || (runtime_vector[id(i->callee)] && !(split && member_pos.contains(i->callee)))))
+                            || (!(split && member_pos.contains(i->callee)) && runtime_vector[id(i->callee)])))
                         depth_known = true;
                 }
                 if (cold_block) noreturn_blocks.insert(b);
@@ -2254,7 +2609,10 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                     if (flat && (f != flat || g == flat)) continue;
                     u32 gp = member_pos.find(g)->second;
                     if (split && late[gp] <= late[member_pos.find(f)->second]) continue;
-                    if (!split) helpers.wait(cleanups[gp]);
+                    if (!split) {
+                        helpers.wait(cleanups[gp]);
+                        if (helpers.has_failed()) return;
+                    }
                     u32 gsz = split ? size_of[id(g)] : member_size[gp];
                     if (member_wrap[member_pos.find(f)->second] && f->always_inline && size + gsz > scc_always_limit) continue;
                     auto usual = [&] {
@@ -2572,7 +2930,7 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                 if (!vector_only && sites(g) == 0 && !recursive[gi])
                     for (const Inst* i : insts_of(*g))
                         if (i->op == Op::Call && inlining_edge(i) && size_of[id(i->callee)] > single_site_limit)
-                            scc_dead.push_back(u32(id(i->callee)));
+                            dead.push_back(u32(id(i->callee)));
                 for (usize bi = before; bi + 1 < f->blocks.size(); ++bi) {
                     Block* nb = f->blocks[bi];
                     if (!vector_only && any_of(nb->insts, noreturn_call)) noreturn_blocks.insert(nb);
@@ -2608,13 +2966,15 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                     Function* g = i->op == Op::Call ? i->callee : nullptr;
                     if (!g || !g->always_inline || g->is_runtime) continue;
                     bool member = scc.size() > 1 && member_pos.contains(g);
-                    if (!member && g->blocks.empty()) continue;
                     usize gi = id(g);
-                    u32 gs = size_of[gi];
+                    bool dep_edge = !member && inlining_edge(i) && gi < n;
+                    if (!member && (dep_edge ? g->blocks.empty() : init_empty[gi])) continue;
+                    u32 gs = dep_edge ? size_of[gi] : init_size_of[gi];
+                    u8 gz = dep_edge ? zmm[gi] : init_zmm[gi];
                     const char* why = recursive[gi] || g == f || member
                         ? "it is recursive (in a call cycle with the caller)"
                         : (g->attrs & FnAttr::NoInline) ? "it is also declared noinline"
-                        : !m.avx512 && !f->avx512_target && zmm[gi]
+                        : !m.avx512 && !f->avx512_target && gz
                         ? "its AVX-512 code would move into a caller without that target"
                         : target_mismatch(*g, *f) ? "its target(...) code would move into a caller without that target"
                         : gs > always_attr_limit ? "callee too large"
@@ -2671,76 +3031,147 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
             }
         };
         if ((vector_only || split) && scc.size() > 1) {
-            Vec<UnorderedMap<u32, i32>> deltas(scc.size());
             Vec<u8> changed(scc.size(), 0);
+            Vec<u32> by_round[6];
+            for (usize k = 0; k < scc.size(); ++k) by_round[late.empty() ? 0 : late[k]].push_back(u32(k));
             for (u8 round = 0; round < 6; ++round) {
-                Vec<DeferredTask*> tasks;
-                for (usize k = 0; k < scc.size(); ++k)
-                    if ((late.empty() ? 0 : late[k]) == round)
-                        tasks.push_back(helpers.defer([&, k] { process_member(scc[k], deltas[k], changed[k]); }));
-                for (DeferredTask* t : tasks) helpers.wait(t);
+                auto& ks = by_round[round];
+                if (ks.empty()) continue;
+                std::sort(ks.begin(), ks.end(), [&](u32 a, u32 b) {
+                    u32 sa = size_of[id(scc[a])], sb = size_of[id(scc[b])];
+                    return sa != sb ? sa > sb : a < b;
+                });
+                helpers.for_each(ks.size(), [&](usize idx) {
+                    u32 k = ks[idx];
+                    UnorderedMap<u32, i32> local_delta;
+                    Vec<u32> local_dead;
+                    Vec<u32> local_member_dead;
+                    UnorderedSet<const Function*> local_members_gone;
+                    process_member(scc[k], local_delta, local_dead, local_member_dead, local_members_gone, changed[k]);
+                });
+                if (helpers.has_failed()) return;
             }
             for (usize k = 0; k < scc.size(); ++k) {
                 if (member_intrinsic[k]) intrinsic[id(scc[k])] = 1;
-                for (auto [key, d] : deltas[k]) scc_delta[key] += d;
                 scc_changed[s] |= changed[k];
             }
-        } else {
+        } else if (members) {
+            // Guard direct member calls so any published cleanups always join before stack unwind.
+            auto run_seq = [&](Function* f) {
+                if (helpers.has_failed()) return;
+                if (catch_worker_fatal_bool([&] {
+                        process_member(f, scc_delta, scc_dead, scc_member_dead, scc_members_gone, scc_changed[s]);
+                    }))
+                    helpers.mark_failed();
+            };
             for (Function* f : scc)
-                if (f != flat) process_member(f, scc_delta, scc_changed[s]);
-            if (flat) process_member(flat, scc_delta, scc_changed[s]);
+                if (f != flat) run_seq(f);
+            if (flat) run_seq(flat);
+        } else {
+            process_member(scc[0], scc_delta, scc_dead, scc_member_dead, scc_members_gone, scc_changed[s]);
         }
 
         for (DeferredTask* t : cleanups) helpers.wait(t);
+        if (helpers.has_failed()) return;
         if (!scc_changed[s]) return;
         if (vector_only && none_of(scc, [&](Function* f) { return intrinsic[id(f)] || forced(f); }))
             return;
         if (scc.size() == 1) return finish_function(scc[0]);
-        Vec<DeferredTask*> finish;
-        for (Function* f : scc) finish.push_back(helpers.defer([&, f] { finish_function(f, false); }));
-        for (DeferredTask* t : finish) helpers.wait(t);
+        helpers.for_each(scc.size(), [&](usize k) { finish_function(scc[k], false); });
+        if (helpers.has_failed()) return;
         if (!vector_only)
             for (Function* f : scc) compute_float_leaf(f);
     };
     auto list_uses = [&m](Function& f) {
         list_calls_and_global_uses(f, m.globals.size());
     };
-    auto process_and_list = [&](usize s, TaskQueue& helpers) {
+    auto process_and_list = [&](usize s, InlineDagQueue& helpers) {
         process(s, helpers);
-        if (vector_only) return;
+        if (vector_only || helpers.has_failed()) return;
         const Vec<Function*>& scc = sccs[s];
         if (scc.size() == 1) return list_uses(*scc[0]);
-        Vec<DeferredTask*> lists;
-        for (Function* f : scc) lists.push_back(helpers.defer([&, f] { list_uses(*f); }));
-        for (DeferredTask* t : lists) helpers.wait(t);
+        helpers.for_each(scc.size(), [&](usize k) { list_uses(*scc[k]); });
     };
-    Vec<Vec<u32>> waves(levels);
-    for (usize s = 0; s < sccs.size(); ++s) waves[level[s]].push_back(u32(s));
-    for (Vec<u32>& wave : waves) {
-        u64 work = 0;
-        Vec<u32> order = largest_first(
-            wave.size(),
-            [&](usize k) {
-                u64 w = 0;
-                for (Function* f : sccs[wave[k]]) {
-                    w += vector_only || size_of[id(f)] >= 1u << 20 ? function_size(*f) : size_of[id(f)];
-                    for (u32 g : callee_ids[id(f)]) w += min(size_of[g], hinted_limit);
-                }
-                return w;
-            },
-            work
-        );
-        for (u32& k : order) k = wave[k];
-        usize tasks = 0;
-        for (u32 s : wave)
-            if (sccs[s].size() > 1) tasks += sccs[s].size();
-        parallel_for_with_tasks(order, work * work_ns, tasks, process_and_list);
-        for (u32 s : wave) {
-            for (auto [k, d] : site_delta[s]) call_sites[k] = u32(i64(call_sites[k]) + d);
-            site_delta[s] = {};
-            for (u32 k : dead_delta[s]) ++dead_sites[k];
-            dead_delta[s] = {};
+    const usize num_sccs = sccs.size();
+    Vec<u64> cp(num_sccs, 0);
+    u64 total_work = 0;
+    usize extra_tasks = 0;
+    for (usize s = 0; s < num_sccs; ++s) {
+        u64 w = 0;
+        for (Function* f : sccs[s]) {
+            w += vector_only || size_of[id(f)] >= 1u << 20 ? function_size(*f) : size_of[id(f)];
+            for (u32 g : callee_ids[id(f)]) w += min(size_of[g], hinted_limit);
         }
+        cp[s] = w;
+        total_work += w;
+        if (sccs[s].size() > 1) extra_tasks += sccs[s].size();
+    }
+    usize threads = thread_count(num_sccs + extra_tasks, total_work * work_ns);
+    if (threads <= 1 || num_sccs == 0) {
+        InlineDagQueue seq_helpers(false);
+        for (usize s = 0; s < num_sccs && !seq_helpers.has_failed(); ++s) process_and_list(s, seq_helpers);
+        if (seq_helpers.has_failed()) report_worker_fatal();
+    } else {
+        Vec<u32> scc_of(n + 1, 0);
+        for (usize s = 0, k = 0; s < num_sccs; k += sccs[s].size(), ++s)
+            for (usize j = 0; j < sccs[s].size(); ++j) scc_of[k + j] = u32(s);
+        Vec<u32> dep_count(num_sccs, 0);
+        Vec<u32> caller_off(num_sccs + 1, 0);
+        Vec<u32> seen_scc(num_sccs, ~u32{0});
+        auto for_callee_sccs = [&](auto&& visit) {
+            seen_scc.assign(num_sccs, ~u32{0});
+            for (usize s = 0, k = 0; s < num_sccs; k += sccs[s].size(), ++s)
+                for (usize j = 0; j < sccs[s].size(); ++j)
+                    for (u32 g : callee_ids[k + j])
+                        if (g < n) {
+                            u32 c = scc_of[g];
+                            if (c != s && seen_scc[c] != u32(s)) {
+                                seen_scc[c] = u32(s);
+                                visit(u32(s), c);
+                            }
+                        }
+        };
+        for_callee_sccs([&](u32 s, u32 c) { ++dep_count[s], ++caller_off[c + 1]; });
+        for (usize c = 0; c < num_sccs; ++c) caller_off[c + 1] += caller_off[c];
+        Vec<u32> caller_adj(caller_off[num_sccs]);
+        Vec<u32> cursor = caller_off;
+        for_callee_sccs([&](u32 s, u32 c) { caller_adj[cursor[c]++] = s; });
+        for (usize s = num_sccs; s-- > 0;) {
+            u64 best = 0;
+            for (u32 e = caller_off[s]; e < caller_off[s + 1]; ++e) best = max(best, cp[caller_adj[e]]);
+            cp[s] += best;
+        }
+        Vec<u32> init_ready;
+        init_ready.reserve(num_sccs);
+        for (usize s = 0; s < num_sccs; ++s)
+            if (dep_count[s] == 0) init_ready.push_back(u32(s));
+        std::sort(init_ready.begin(), init_ready.end(), [&](u32 a, u32 b) {
+            return cp[a] != cp[b] ? cp[a] > cp[b] : a < b;
+        });
+        auto pending = std::make_unique<Atomic<u32>[]>(num_sccs);
+        for (usize s = 0; s < num_sccs; ++s) pending[s].store(dep_count[s], std::memory_order_relaxed);
+        InlineDagQueue queue(true, &init_ready, &cp, num_sccs);
+        parallel_team(threads, total_work * work_ns, [&] {
+            Vec<u32> unlocked;
+            u32 s = InlineDagQueue::no_scc;
+            for (;;) {
+                if (s == InlineDagQueue::no_scc && !queue.next_scc(s)) break;
+                if (catch_worker_fatal_bool([&] { process_and_list(s, queue); })) {
+                    queue.mark_failed();
+                    break;
+                }
+                if (queue.has_failed()) break;
+                unlocked.clear();
+                for (u32 e = caller_off[s]; e < caller_off[s + 1]; ++e) {
+                    u32 p = caller_adj[e];
+                    if (pending[p].fetch_sub(1, std::memory_order_acq_rel) == 1) unlocked.push_back(p);
+                }
+                u32 next = InlineDagQueue::no_scc;
+                if (!unlocked.empty()) queue.push_ready(unlocked, next);
+                queue.scc_done();
+                s = next;
+            }
+        });
     }
     bool any = any_of(scc_changed, [](u8 c) { return c != 0; });
     if (vector_only && !any) return false;
