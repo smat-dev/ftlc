@@ -380,7 +380,8 @@ struct NsInfo {
     u32 sym;
     u32 parent;
     bool inl;
-    bool header;
+    bool header = false;
+    u32 tu = 0;
     Vec<u32> usings;
     Vec<usize> using_pos{};
     SrcLoc loc{};
@@ -683,7 +684,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     void define_decl_only_instances();
     bool link_earlier_unit_instance(Func* f);
     Vec<u32> last_named_, earlier_named_;
-    Vec<NsInfo> nss_{NsInfo{0, 0, false, false, {}}};
+    Vec<NsInfo> nss_{NsInfo{0, 0, false, false, 0, {}}};
     int decl_ns_ = -1;
     Vec<Pair<u32, u32>> block_usings_;
     struct BlockDefaults {
@@ -890,7 +891,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     void finish_noproto_calls(bool last);
     bool tgmath();
     Func* tgmath_target(Func* f, const Vec<Expr*>& args);
-    Expr* typeid_object(Type* t, SrcLoc loc);
+    Expr* typeid_object(Type* t, SrcLoc loc, bool exception = false);
     Expr* typeid_dynamic(Expr* v, SrcLoc loc);
     Func* dyn_typeid_ = nullptr;
     String mangle(Type* t);
@@ -2546,6 +2547,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     void to_static(Var* v, Func* f, const String& prefix);
     Expr* static_ref_temps(usize rb, usize tm, Func* f, SrcLoc loc);
     void wrap_main_for_statics();
+    void static_exit_body(Func* sf, SrcLoc loc);
     static bool is_ctad_placeholder(Type* t) { return t->kind == TypeKind::Dep && t->count == Type::ctad_count; }
     Type* dep_type() {
         Type* t = arena().make<Type>();
@@ -3086,6 +3088,8 @@ class Parser : TokenCursor, ParseState, SoftState {
     Vec<Pair<u32, Type*>> tu_tags_;
     Vec<Pair<u32, void*>> group_local_;
     Vec<Pair<u32, Var*>> header_statics_;
+    struct HeaderForward { u32 name; Func *definition, *declaration; };
+    Vec<HeaderForward> header_forwards_;
     Vec<Pair<u32, Type*>> group_tags_;
     [[gnu::noinline]] void tu_local(u32 sym, void* p, SrcLoc loc) {
         (in_group_header(loc) ? group_local_ : tu_local_).push_back({sym, p});
@@ -3115,6 +3119,66 @@ class Parser : TokenCursor, ParseState, SoftState {
         return tu_main_lines_ && main_line(loc.line) == 2;
     }
     usize tu_count_ = 0;
+    // TU read sets still use local indices. Only identities use the global numbering.
+    u32 global_tu(usize unit) const {
+        auto* ids = parse_setup.global_tu_ids;
+        return ids && unit < ids->size() ? (*ids)[unit] : u32(unit);
+    }
+    u32 function_ord_ = 0, global_ord_ = 0;
+    Vec<u64> symbol_order_[u8(IR::SymKind::ExcTypeId) + 1];
+    usize shard_funcs_ = 0, shard_globals_ = 0, shard_inits_ = 0, shard_tls_ = 0;
+    UnorderedMap<Stmt*, u32> init_units_, init_priorities_;
+    UnorderedMap<Stmt*, Var*> init_owners_;
+    UnorderedMap<Stmt*, Pair<Func*, bool>> init_hooks_;
+    Stmt *statics_reg_ = nullptr, *progname_init_ = nullptr;
+    UnorderedMap<Func*, Vec<TArg>> link_args_;
+    void stamp_unit();
+    void finish_symbols();
+    void split_initializers(Func* init);
+    struct StaticOwner {
+        Type* cls = nullptr;
+        TemplateDef* primary = nullptr;
+        Vec<TArg> args;
+        Func* fn = nullptr;
+        u32 name = 0, ordinal = 0;
+        bool strong = false;
+    };
+    struct ClosureAnchor {
+        StaticOwner var;
+        u32 ns = 0, next = 0;
+        Var** object = nullptr;
+    };
+    ClosureAnchor* closure_anchor_ = nullptr;
+    UnorderedMap<const StructDef*, ClosureAnchor> closure_vars_;
+    String variable_key(const StaticOwner& owner, u32 ns);
+    StaticOwner vtmpl_owner_;
+    UnorderedMap<Var*, StaticOwner> owners_;
+    struct InitOwner {
+        Parser* parser;
+        Var* owner = nullptr;
+        usize start;
+        explicit InitOwner(Parser* p) : parser(p), start(p->global_init_ ? p->global_init_->body->clist().size() : 0) {}
+        ~InitOwner();
+    };
+    const String& global_key(Var* g);
+    String symbol_key(IR::SymKind kind, i64 id);
+    UnorderedSet<IR::LinkInfo*> resolving_;
+    UnorderedMap<Func*, String> dispatch_names_;
+    void split_dispatchers();
+    void collect_finalizers();
+    void export_targets();
+    Vec<Type*> address_signatures_;
+    usize address_bodies_ = 0, exported_addresses_ = 0, exported_objects_ = 0;
+    UnorderedSet<StructDef*> exported_bases_;
+    UnorderedMap<Var*, Var*> static_guards_;
+    bool internal_ns(u32 ns) const;
+    const String& canonical_type(Type* t);
+    void append_canonical_targ(const TArg& a, String& key);
+    UnorderedMap<Type*, const String*> canonical_type_memo_;
+    UnorderedMap<String, String> type_nodes_;
+    const String& function_key(Func* f);
+    String function_signature(Func* f, bool enclosing = false);
+    void image_symbols(Var* g, Type* t, u32 off, UnorderedSet<u32>& occupied, bool overlap = false);
     UnorderedMap<Func*, Func*> c_view_first_;
     usize tu_start_ = 0;
     bool program_specs_ = false;
@@ -3194,6 +3258,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     };
     UnorderedMap<Type*, usize> tu_tag_pos_;
     UnorderedMap<u32, TuTag> tu_prev_tags_;
+    UnorderedMap<u64, Pair<usize, TemplateDef*>> tu_primary_templates_;
     UnorderedSet<u32> tu_distinct_tags_;
     UnorderedMap<u32, Type*> tu_prev_typedefs_;
     UnorderedSet<u32> tu_distinct_typedefs_;
@@ -3292,6 +3357,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     int exc_type_id(Type* t);
     bool class_ptr_catch(Type* thrown, Type* caught);
     bool catchable_base(Type* base, Type* derived);
+    i64 catch_adjustment(Type* base, Type* derived, bool pointer);
     Expr* exc_cleanup() { return exc_destroys(exc_boundary_); }
     Expr* exc_destroys(usize from, usize to = SIZE_MAX, usize* pieces = nullptr);
     Expr* arm_cleanup(Expr* cleanup, usize mark, Expr* slot = nullptr);
@@ -3458,7 +3524,8 @@ class Parser : TokenCursor, ParseState, SoftState {
     Vec<Func*> func_by_id_;
     static constexpr i64 first_func_id = 16;
     Func* func_of_id(i64 id) const {
-        u64 k = u64(id - first_func_id);
+        if (id < first_func_id) return nullptr;
+        u64 k = u64(id) - first_func_id;
         return k < func_by_id_.size() ? func_by_id_[k] : nullptr;
     }
     usize fid_unit_start_ = 0;
@@ -4124,7 +4191,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     const Entry* lookup_here(u32 sym) const;
     const Entry* lookup_ns_memo(const Vec<Entry>& st, u32 sym) const;
     const Entry* lookup_global_entry(const Vec<Entry>& st) const;
-    Type* qualified_class_before(usize k) const;
+    Type* qualified_class_before(usize k, usize* start = nullptr) const;
     Type* typedef_named(u32 sym) const;
 
     Func* rt(StringView name);
@@ -4176,6 +4243,11 @@ class Parser : TokenCursor, ParseState, SoftState {
     }
     Expr* scalar_zero(Type* t, SrcLoc loc) { return int_lit(0, t->is_enum ? Types::unqual(t) : int_type, loc); }
     Expr* int_lit(i64 v, Type* ty, SrcLoc loc = {});
+    Expr* symbol_lit(IR::SymKind kind, i64 v, Type* ty, SrcLoc loc = {}) {
+        Expr* e = int_lit(v, ty, loc);
+        if (prog_.sharded) e->sym_kind = kind;
+        return e;
+    }
     static inline Type vph_entry{}, vph_dep_entry{};
     Expr* enum_const_lit(const Entry& e, SrcLoc loc);
     Expr* vph_lit(i64 v, u8 vph, SrcLoc loc);
@@ -4666,6 +4738,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     Expr* str_flag(Expr* s) { return cast(member(s, str_flag_off(), schar_type), long_type); }
     Expr* str_mask(Expr* s);
     Expr* str_data(Expr* s);
+    Expr* checked_index(Expr* obj, Expr* arg, int kind, SrcLoc loc);
     Expr* str_size(Expr* s);
     Expr* str_bind(Expr* s, Expr** pre);
     Expr* evaluate_first(Expr* arg, Expr** pre, SrcLoc loc);
@@ -5522,6 +5595,8 @@ class Parser : TokenCursor, ParseState, SoftState {
         Vec<Pair<u32, i64>> scope;
         mutable NameSlots slots;
         String key, c_name;
+        u32 unit = 0, decl = 0;
+        Func* local = nullptr;
         Pair<usize, usize> at{SIZE_MAX, 0};
         Type* cls = nullptr;
         u32 ns = 0;

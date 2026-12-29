@@ -238,6 +238,7 @@ Stmt* Parser::not_constant(Stmt* s, SrcLoc loc) {
 Stmt* Parser::asm_impossible_stmt(SrcLoc loc) {
     Expr* e = mk(ExprKind::Syscall, long_type, loc);
     u64 at = u64(loc.line) << 24 | min<u32>(loc.col, 0xffffff);
+    prog_.deferred_asm_error = true;
     e->ival = asm_imm(AsmOp::AsmImpossible, i64(at));
     return expr_stmt(cast(e, void_type), loc);
 }
@@ -1117,10 +1118,16 @@ Stmt* Parser::naked_body(Func* f) {
                                         target_name());
     String out;
     asm_directives(text, loc);
-    if (String err = assemble_att(text, out); !err.empty())
+    AsmFile af;
+    af.loc = loc;
+    if (String err = assemble_att(text, out, &af.ext); !err.empty())
         fatal(loc, "cannot assemble this asm in a naked function: {}", err);
     lx_.strings.push_back(std::move(out));
-    return asm_defined_body(f, lx_.strings.size() - 1);
+    af.code = lx_.strings.size() - 1;
+    if (af.ext.empty()) return asm_defined_body(f, af.code);
+    af.host = f;
+    resolve_asm_symbols(af);
+    return f->body;
 }
 
 void Parser::temp_dtor(Var* t) {
@@ -1502,6 +1509,7 @@ void Parser::bind_names(Var* obj, const Vec<u32>& names, Vec<Stmt*>& out, SrcLoc
         if (depth()) gn += "." + std::to_string(static_counter_++);
         Var* g = new_global(gn, ty);
         g->tls = obj->tls;
+        if (prog_.sharded && fn_ && depth()) fn_statics_.push_back({fn_, name, g});
         declare(name, EntryKind::Var, g, 0, at);
         return g;
     };
@@ -1744,6 +1752,13 @@ Var* Parser::outer_var(u32 sym, u32 ns, Type* ty, bool tls, bool is_const, SrcLo
         g->tls = tls;
         g->is_const = is_const;
         g->undefined = undef;
+        g->tls_undef = tls && cxx() && !in_runtime();
+        if (prog_.sharded) {
+            auto* info = g->rare.own().symbol = arena().make<IR::LinkInfo>();
+            info->linkage = internal_ns(ns) ? IR::Linkage::Internal : IR::Linkage::StrongExternal;
+            ns_prefix_to(ns, info->key);
+            info->key += interner().name(sym);
+        }
         g->data().assign(ty->size, 0);
         prog_.globals.push_back(g);
     }
@@ -1788,6 +1803,7 @@ Stmt* Parser::local_decl() {
             }
             Var* done = new_global("__sb.once." + std::to_string(static_counter_++), int_type);
             done->tls = hv->tls;
+            if (prog_.sharded) fn_statics_.push_back({fn_, interner().intern("__sb.once"), done});
             Stmt* once = mk_stmt(StmtKind::If, loc);
             once->expr = bin(ExprKind::Eq, int_type, var_ref(done, loc), int_lit(0, int_type, loc));
             once->body = block_of({expr_stmt(assign(var_ref(done, loc), int_lit(1, int_type, loc)), loc)}, loc);
@@ -1927,8 +1943,13 @@ Stmt* Parser::local_decl() {
             if (!g) {
                 usize known = prog_.globals.size();
                 g = outer_var(gname, gname != name ? 0u : cur_ns_, ty, ds.is_tls, cst, dloc, false, gname == name);
-                if (prog_.globals.size() > known && !in_runtime() && !(fn_ && fn_->declared_inline))
-                    (attrs_in(ds.from, pos_).fn & FnAttr::Weak || pragma_weak(name) ? g->weak_undef : g->undefined) = true;
+                if (prog_.globals.size() > known && !in_runtime() && (prog_.sharded || !fn_ || !fn_->declared_inline)) {
+                    if (attrs_in(ds.from, pos_).fn & FnAttr::Weak || pragma_weak(name)) {
+                        g->weak_undef = true;
+                        if (auto* info = g->rare.get().symbol; info && info->linkage == IR::Linkage::StrongExternal)
+                            info->linkage = IR::Linkage::WeakExplicit;
+                    } else g->undefined = true;
+                }
             }
             {
                 Type *a = Types::unqual(g->ty), *b = Types::unqual(ty);
@@ -2949,7 +2970,7 @@ bool Parser::starts_decl() {
     if (spec && (is_ident(S_typeof) || is_ident(S___typeof__) || is_ident(S___typeof) || is_ident(S_typeof_unqual)
         || is_ident(S_union)))
         return true;
-    if (spec && !cxx() && (is_ident(S__BitInt) || is_ident(S__Atomic) || is_ident(S_alignas) || is_ident(S__Alignas)))
+    if (spec && (is_ident(S__BitInt) || is_ident(S__Atomic) || (!cxx() && (is_ident(S_alignas) || is_ident(S__Alignas)))))
         return true;
     if (spec && cxx() && is_ident(S_decltype) && peek(1).kind == Tok::LParen) {
         usize k = paren_close(1) + 1;
@@ -3311,8 +3332,10 @@ void Parser::mark_musttail_return(Expr* e, SrcLoc loc) {
     while (c && c->kind == ExprKind::Cast) c = c->a;
     if (c && c->kind == ExprKind::Comma && c->a->kind == ExprKind::Call && c->b->kind == ExprKind::Var)
         c = c->a;
-    if (c && c->kind == ExprKind::Call) c->bit_offset = Expr::musttail_call;
-    else if (!in_runtime())
+    if (c && c->kind == ExprKind::Call) {
+        c->bit_offset = Expr::musttail_call;
+        if (prog_.sharded) prog_.needs_unity = true;
+    } else if (!in_runtime())
         warning(Warn::Musttail, loc, "FTLC does not make this 'musttail' return a tail call: its value is not the "
                 "result of a call");
 }

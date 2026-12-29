@@ -124,7 +124,7 @@ enum class Warn : u8 {
     Count
 };
 [[nodiscard]] bool warn_on(Warn w);
-[[nodiscard]] bool warn_requested(Warn w);
+[[nodiscard]] bool warn_requested(Warn w, bool explicit_only = false);
 [[nodiscard]] bool warn_explicit(Warn w);
 [[nodiscard]] int warn_permerror(Warn w);
 bool diag_set_warning(const char* name, bool on);

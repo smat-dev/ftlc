@@ -39,6 +39,29 @@ ftlc --diff-opt main.c      # run at -O0 and -O3 and compare the output
 ftlc --facts=facts.json main.c   # what the optimizer did, as JSON
 ```
 
+On Linux, `ftlc --shards=4 -j4 *.cpp` runs up to four single-threaded C++ frontend workers and merges their IR
+before whole-program optimization. An explicit `--shards=N` is capped by the input count and can exceed
+`-j`. More workers can use more memory. The default `--shards=auto` selects up to
+`min(jobs, physical cores, 16, floor(inputs / 8))` workers, staying in unity for single jobs, fewer than 24
+inputs, less than 512 KiB of input source or partitions that do not cut estimated frontend work by at least a
+third. The physical core limit uses the Linux CPU affinity mask and is omitted if topology is unavailable.
+`--shards=1` forces unity. The command line overrides `FTLC_SHARDS`.
+
+The following use the unity frontend even with an explicit worker count.
+
+- C or mixed-language inputs, archives, compilation to objects, preprocessing, syntax checks, assembly or
+  IR output, debug information, dependency generation (including `-MD`), reactors and exports
+- Plugins, `--facts`, source fixes, `-Wperf`, explicit `-Wodr`, `-Wunused-function` and requested caching
+  (`--cache`, `--cache=on` or `FTLC_CACHE=1`)
+- Custom allocators and allocation operators, function aliases, member function pointer conversions between
+  base and derived classes, custom sections, `musttail` calls, deferred assembly diagnostics and ambiguous
+  union initializers
+
+If a worker discovers one of these conditions, the driver retries in unity. A worker error takes precedence
+over a request to retry in unity. Automatic mode also retries in unity if it cannot create worker files
+or processes. With workers, `--time` and `--time=json` report
+partitioning and worker time as `shard_fork`, IR merging as `shard_merge` and profile processing as `profile`.
+
 On Linux, `FTLC_UNIT_JOBS=4 ftlc -j8 -c a.c b.c c.c d.c` compiles up to four of the sources at once (largest
 first), each with its share of the threads (here two); `-fsyntax-only` too. The default is one source at a time.
 Diagnostics show in the order the command names the sources, and the exit status is the worst. Each source

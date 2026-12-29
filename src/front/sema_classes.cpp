@@ -165,8 +165,13 @@ void Parser::define_pending_var_templates() {
         usize tmark = temps_.size();
         bool brace = toks_[pos_ - 1].kind == Tok::LBrace || is(Tok::LBrace);
         if (toks_[pos_ - 1].kind == Tok::LBrace) --pos_;
+        ClosureAnchor anchor;
+        if (prog_.sharded) anchor.var = owners_.at(pv.g);
+        Override closure(closure_anchor_, prog_.sharded ? &anchor : nullptr);
         Expr* init = brace ? initializer() : assignment();
         Var* g = pv.g;
+        InitOwner init_owner(this);
+        if (prog_.sharded) init_owner.owner = g;
         if (brace && init->args().empty() && !g->ty->is_class()) init->args().push_back(cast(int_lit(0, int_type, pv.loc), g->ty));
         Expr* c = g->ty->is_class() ? init_object(g, init, pv.loc)
             : g->ty->is_scalar()    ? assign(var_ref(g, pv.loc), cast(rvalue(brace ? init->args()[0] : init), g->ty))
@@ -188,10 +193,13 @@ Expr* Parser::var_template_ref(TemplateDef* td, SrcLoc loc) {
               String(interner().name(td->name)));
     auto tkey = [&](const char* kind) { return kind + std::to_string(reinterpret_cast<uptr>(td)) + ":" + targ_key(targs); };
     u32 obj_align = 0;
+    TemplateDef* origin = td;
+    auto owner = [&] { return StaticOwner{origin->owner, origin, targs, nullptr, origin->name}; };
     auto new_object = [&](Type* t) {
         Var* g = new_global("__vtmpl" + std::to_string(var_tmpl_objects_.size()), t);
         g->loc = loc;
         g->align = u16(max<u32>(g->align, obj_align));
+        if (prog_.sharded) owners_[g] = owner();
         return g;
     };
     if (vtmpl_any_pending_ && var_init && !any_dependent(targs))
@@ -235,6 +243,9 @@ Expr* Parser::var_template_ref(TemplateDef* td, SrcLoc loc) {
         pair_params(ooc->outer->params, td->owner->sd->bindings, b);
     }
     bool any_dep = any_dependent(targs);
+    ClosureAnchor anchor;
+    if (prog_.sharded && !any_dep) anchor.var = owner();
+    Override closure(closure_anchor_, anchor.var.name ? &anchor : nullptr);
     if (!any_dep && td->constraints() && !check_constraints(td, targs)) {
         if (sfinae_) return sfinae_fail_ = true, int_lit(0, int_type, loc);
         fatal(loc, "template constraint failure for '{}'", String(interner().name(td->name)));
@@ -247,7 +258,9 @@ Expr* Parser::var_template_ref(TemplateDef* td, SrcLoc loc) {
         pair_params(ps->params, out, b);
     }
     SavedState st = save();
+    InitOwner init_owner(this);
     auto done = [&](Var* g) {
+        if (prog_.sharded && owners_.contains(g)) init_owner.owner = g;
         pop_scope();
         restore(st);
         if (vtmpl_any_extern_ && !g->undefined)
@@ -334,11 +347,15 @@ Expr* Parser::var_template_ref(TemplateDef* td, SrcLoc loc) {
         bool sv_vt;
         ~InitRedirect() { slot = saved, vt = sv_vt; }
     } redirect{global_init_, global_init_, in_vtmpl_, exchange(in_vtmpl_, true)};
-    if (vds.is_tls && cxx() && !in_runtime()) global_init_ = tls_lazy_func(loc);
+    if (vds.is_tls && cxx() && !in_runtime()) {
+        global_init_ = tls_lazy_func(loc);
+        init_owner.start = global_init_->body->clist().size();
+    }
     if (is(Tok::Ident) && (peek().sym == sym_load_ || peek().sym == sym_load_lax_) && !any_dep) {
         --pos_;
         Var*& g = var_tmpl_objects_[tkey("load:")];
         if (!g) g = load_variable(td->name, vt, deduced, true, loc);
+        if (prog_.sharded && g && !g->rare.get().symbol) owners_[g] = owner();
         return done(g);
     }
     bool declared_constexpr = false;
@@ -375,6 +392,7 @@ Expr* Parser::var_template_ref(TemplateDef* td, SrcLoc loc) {
         else if (it != var_tmpl_values_.end()) {
             pop_scope();
             restore(st);
+            if (prog_.sharded) vtmpl_owner_ = owner();
             vtmpl_const_key_ = memo_key;
             return vtmpl_const_expr_ = int_lit(it->second, vt, loc);
         }
@@ -428,6 +446,7 @@ Expr* Parser::var_template_ref(TemplateDef* td, SrcLoc loc) {
         }
     }
 parse_init:
+    anchor.next = 0;
     Expr* init;
     if (toks_[pos_ - 1].kind == Tok::LBrace || is(Tok::LBrace) || no_init) {
         if (toks_[pos_ - 1].kind == Tok::LBrace) pos_ -= 1;
@@ -540,6 +559,7 @@ parse_init:
     if (known && is_const && r->ty->is_integer() && r->kind != ExprKind::Int) r = int_lit(v, r->ty, loc);
     if (is_const) {
         vtmpl_const_expr_ = r;
+        if (prog_.sharded && !any_dep) vtmpl_owner_ = owner();
         if (!any_dep) vtmpl_const_key_ = memo ? memo_key : tkey("");
     }
     return r;
@@ -556,6 +576,7 @@ Expr* Parser::vtmpl_object(Expr* e, SrcLoc loc) {
             write_const(v, e->ty, e, 0);
         }
         v->has_init = v->is_const = v->const_agg = v->ro_image = true;
+        if (prog_.sharded) owners_[v] = vtmpl_owner_;
         g = v;
     }
     return var_ref(g, loc);
@@ -873,6 +894,8 @@ bool Parser::run_static_inits() {
         fn_ = global_init_func();
         usize mark = temps_.size();
         pos_ = d.pos;
+        InitOwner init_owner(this);
+        if (owners_.contains(d.g)) init_owner.owner = d.g;
         Expr* init = cast(rvalue(assignment()), d.g->ty);
         push_static_init(d.g, assign(var_ref(d.g, d.loc), init), d.loc, true, true);
         global_temps(mark, d.loc);
@@ -3093,13 +3116,18 @@ Type* Parser::class_body(Type* st, u32 name) {
                     Func* saved;
                     ~InitRedirect() { slot = saved; }
                 } redirect{global_init_, global_init_};
-                if (g->tls && cxx() && !in_runtime() && !fn_) {
+                if (g->tls && cxx() && !in_runtime() && (!fn_ || sd->tmpl)) {
                     Func* ti = tls_lazy_func(dloc);
                     g->tls_dyn = true;
                     redirect.saved = global_init_;
                     global_init_ = ti;
                 }
                 Expr* init = nullptr;
+                InitOwner init_owner(this);
+                bool odr = sd->tmpl || is_inline || ds.is_inline || is_constexpr || ds.is_constexpr;
+                ClosureAnchor anchor;
+                if (prog_.sharded) anchor.var = {st, nullptr, {}, nullptr, fname, 0, !odr};
+                Override closure(closure_anchor_, prog_.sharded && odr ? &anchor : nullptr);
                 Func* sv_fn = fn_;
                 bool named = false;
                 bool lazy_inst = implicit_instance(sd);
@@ -3108,6 +3136,12 @@ Type* Parser::class_body(Type* st, u32 name) {
                 };
                 auto add_static = [&] {
                     prog_.globals.push_back(g);
+                    if (prog_.sharded) {
+                        if (g->tls && sv_fn && !g->has_init && !in_runtime()) g->tls_undef = true;
+                        if (anchor.var.strong && !in_runtime() && !g->spec_def) g->undefined = true;
+                        owners_[g] = anchor.var;
+                        init_owner.owner = g;
+                    }
                     name_static();
                     note_section(g, member_from, decl_end);
                     if (init || is_inline || ds.is_inline)
@@ -3117,7 +3151,7 @@ Type* Parser::class_body(Type* st, u32 name) {
                     && !ft->sd->complete && !ft->sd->lazy && ft->sd != sd) [[unlikely]]
                     diag_kind(DiagKind::IncompleteType, {{DiagEntity::Type, ft}}),
                         fatal(dloc, "variable has incomplete type '{}'", Types::display(ft));
-                bool dyn = cxx() && !fn_ && !in_runtime() && (is(Tok::Assign) || is(Tok::LBrace));
+                bool dyn = cxx() && (!fn_ || g->tls_dyn) && !in_runtime() && (is(Tok::Assign) || is(Tok::LBrace));
                 struct TempFlush {
                     Parser* p;
                     usize mark;
@@ -3753,6 +3787,8 @@ Type* Parser::class_body(Type* st, u32 name) {
         usize mark = temps_.size();
         pos_ = si.pos;
         Var* g = si.g;
+        InitOwner init_owner(this);
+        if (owners_.contains(g)) init_owner.owner = g;
         Expr* init = cast(rvalue(assignment()), g->ty);
         i64 cv;
         if (constant_init(init) || (g->ty->is_integer() && const_eval(init, &cv))) {
@@ -4743,18 +4779,18 @@ bool Parser::subobject_downcast(Type* c, Type* from, u32 s, Type* target, u32* a
 Expr* Parser::store_class_id(Type* cls, Expr* obj) {
     if (!cls->sd->polymorphic) return nullptr;
     if (!cls->sd->has_objects) cls->sd->has_objects = true, object_classes_.push_back(cls->sd);
-    Expr* r = assign(member(obj, cls->sd->cid_offset, int_type), int_lit(word_class_id(cls, cls->sd->cid_offset), int_type));
+    Expr* r = assign(member(obj, cls->sd->cid_offset, int_type), symbol_lit(IR::SymKind::ClassId, word_class_id(cls, cls->sd->cid_offset), int_type));
     Vec<u32> offs;
     collect_cid_offsets(cls, 0, offs);
     for (u32 o : offs)
         if (o != cls->sd->cid_offset)
-            r = comma(r, assign(member(obj, o, int_type), int_lit(word_class_id(cls, o), int_type)));
+            r = comma(r, assign(member(obj, o, int_type), symbol_lit(IR::SymKind::ClassId, word_class_id(cls, o), int_type)));
     for (const VBase& v : cls->sd->vbases) {
         if (!v.ty->sd->polymorphic) continue;
         Vec<u32> vo{v.ty->sd->cid_offset};
         collect_cid_offsets(v.ty, 0, vo);
         for (u32 o : vo) {
-            r = comma(r, assign(member(vbase_lvalue(obj, v), o, int_type), int_lit(word_class_id(cls, v.offset + o), int_type)));
+            r = comma(r, assign(member(vbase_lvalue(obj, v), o, int_type), symbol_lit(IR::SymKind::ClassId, word_class_id(cls, v.offset + o), int_type)));
             Expr* at = bin(ExprKind::Sub, long_type, cast(addr_of(vbase_lvalue(obj, v)), long_type), cast(addr_of(obj), long_type));
             r = comma(r, assign(member(vbase_lvalue(obj, v), o + 4, int_type), cast(bin(ExprKind::Add, long_type, at, int_lit(o, long_type)), int_type)));
         }
@@ -7728,6 +7764,8 @@ Func* Parser::dispatcher_of(Func* f) {
         *d = *f;
         d->name = interner().intern(String(interner().name(f->name)) + ".dispatch");
         d->rare.own().dispatch_of = f;
+        d->rare.own().symbol = nullptr;
+        d->rare.own().dispatch_kind = IR::SymKind::ClassId;
         d->inst_of = nullptr;
         d->constexpr_kind = 0;
         d->lazy = nullptr;
@@ -7865,6 +7903,7 @@ void Parser::build_dispatcher(Func* f, Func* d) {
 
 Func* Parser::class_id_func(const String& name, Type* ret, ListRef<Type*> ps) {
     Func* f = internal_func(interner().intern(name), ret, ps);
+    f->rare.own().dispatch_kind = IR::SymKind::ClassId;
     f->is_noexcept = true;
     return f;
 }
@@ -7890,7 +7929,8 @@ Func* Parser::id_dispatch_func(Vec<Pair<Type*, Func*>>& tab, Type* t, const char
                                ListRef<Type*> ps) {
     for (auto& [c, f] : tab)
         if (c->sd == t->sd) return f;
-    Func* f = class_id_func(String(interner().name(t->sd->name)) + suffix, ret, ps);
+    String name(interner().name(t->sd->name));
+    Func* f = class_id_func(name + suffix, ret, ps);
     tab.push_back({t, f});
     return f;
 }
@@ -7971,15 +8011,19 @@ Expr* Parser::dynamic_cast_to(Expr* v, Type* to, SrcLoc loc) {
         int_lit(0, ptr(target), loc)}, loc);
     return is_ref ? ref_cast_check(comma(set, c), target, loc) : cast(comma(set, c), to);
 }
-Expr* Parser::typeid_object(Type* t, SrcLoc loc) {
+Expr* Parser::typeid_object(Type* t, SrcLoc loc, bool exception) {
     while (t->kind == TypeKind::Ref) t = t->base;
     t = Types::unqual(t);
     if (t->kind == TypeKind::Array && t->elem()->cv)
         if (Type* s = array_minus_cv(t, t->elem()->cv)) t = s;
     const Entry* e = std_entry(interner().intern("type_info"));
-    if (!e || e->kind != EntryKind::Type || !static_cast<Type*>(e->p)->sd->complete)
-        fatal(loc, "'typeid' needs <typeinfo>, which is not included");
-    Type* ti = static_cast<Type*>(e->p);
+    Type* ti = e && e->kind == EntryKind::Type ? static_cast<Type*>(e->p) : nullptr;
+    if (!ti || !ti->sd->complete) {
+        if (!exception) fatal(loc, "'typeid' needs <typeinfo>, which is not included");
+        // The throwing TU need not include <typeinfo>. The runtime type_info
+        // image consists of a single pointer to the mangled name.
+        ti = char_ptr_type;
+    }
     StructDef* sd = t->is_struct() ? t->sd : nullptr;
     if (sd)
         if (auto it = class_typeids_.find(sd); it != class_typeids_.end()) return var_ref(it->second, loc);
@@ -7989,7 +8033,7 @@ Expr* Parser::typeid_object(Type* t, SrcLoc loc) {
         internal = !lf->cls && !lf->declared_inline && !lf->tmpl_inst && lf->constexpr_kind < 2 && !lf->runtime;
     for (u32 ns = sd && !sd->local_class ? sd->ns : 0; ns && !internal; ns = nss_[ns].parent)
         internal = nss_[ns].sym == 0 || interner().name(nss_[ns].sym).starts_with("(tu");
-    if (internal) key += "#" + std::to_string(reinterpret_cast<uptr>(sd));
+    if (internal) key += "#" + std::to_string(global_tu(sd->def_unit));
     Var*& g = typeids_[key];
     if (!g) {
         g = arena().make<Var>();
@@ -7997,6 +8041,10 @@ Expr* Parser::typeid_object(Type* t, SrcLoc loc) {
         String gn = "__ftl_typeid<" + m + ">";
         if (typeid_names_[gn]++) gn += "." + key;
         g->name = interner().intern(gn);
+        if (prog_.sharded) {
+            g->rare.own().symbol = arena().make<IR::LinkInfo>();
+            owners_[g] = {t, nullptr, {}};
+        }
         g->ty = ti;
         g->global = true;
         g->data().assign(ti->size, 0);
@@ -8507,9 +8555,25 @@ void Parser::finish_polymorphism() {
         n = u32(fam.size());
         return &fam;
     };
+    Stmt* cases = nullptr;
+    auto start_cases = [&](Func* f) {
+        if (!prog_.sharded || cases) return;
+        cases = mk_stmt(StmtKind::Switch, loc);
+        cases->expr = var_node(f->params[0], int_type, loc);
+        cases->body = mk_stmt(StmtKind::Block, loc);
+    };
     auto when_id = [&](Func* f, i64 k, Expr* then, Expr*& r) {
+        if (prog_.sharded) {
+            start_cases(f);
+            Stmt* arm = mk_stmt(StmtKind::Case, loc);
+            arm->case_value = k;
+            cases->list().push_back(arm);
+            cases->body->list().push_back(arm);
+            cases->body->list().push_back(return_of(then, loc));
+            return;
+        }
         Expr* cnd = cond_of({r->ty,
-            bin(ExprKind::Eq, int_type, var_node(f->params[0], int_type, loc), int_lit(k, int_type)), then, r}, loc);
+            bin(ExprKind::Eq, int_type, var_node(f->params[0], int_type, loc), symbol_lit(IR::SymKind::ClassId, k, int_type)), then, r}, loc);
         r = cnd;
     };
     auto ids_of = [&](Type* c) {
@@ -8520,7 +8584,10 @@ void Parser::finish_polymorphism() {
         return ids;
     };
     auto return_body = [&](Func* f, Expr* r) {
-        f->body = block_of({return_of(r, loc)}, loc);
+        f->body = mk_stmt(StmtKind::Block, loc);
+        start_cases(f);
+        if (cases) f->body->list().push_back(exchange(cases, nullptr));
+        f->body->list().push_back(return_of(r, loc));
     };
     for (const DynamicCastOffset& d : dynamic_cast_offsets_) {
         Vec<Type*>* cs = family(d.f, d.from);
@@ -8624,7 +8691,7 @@ void Parser::finish_polymorphism() {
         Type* rt = dyn_typeid_->ty->base;
         Expr* r = int_lit(0, rt, loc);
         for (Type* c : poly_classes_)
-            for (i32 id : ids_of(c)) when_id(dyn_typeid_, id, addr_of(typeid_object(c, loc)), r);
+            for (i32 id : ids_of(c)) when_id(dyn_typeid_, id, addr_of(typeid_object(c, loc, prog_.sharded)), r);
         return_body(dyn_typeid_, r);
     }
     list_poly_bases();
@@ -8742,6 +8809,7 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
     if (!static_seq_) static_seq_ = new_global("__ftl_static_seq", long_type);
     declare(name, EntryKind::Var, g, 0, loc);
     fn_statics_.push_back({fn_, name, g});
+    if (prog_.sharded) static_guards_[g] = guard;
     usize tm = temps_.size();
     usize rb = ref_bound_.size();
     last_il_array_ = nullptr;
@@ -8942,7 +9010,8 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
 }
 
 void Parser::wrap_main_for_statics() {
-    if (static_objs_.empty() || !prog_.main) return;
+    if (!prog_.main || (static_objs_.empty() && !(prog_.sharded && cxx()))) return;
+    if (!static_seq_) static_seq_ = new_global("__ftl_static_seq", long_type);
     for (usize i = 0; i < static_objs_.size(); ++i)
         if (Func* d = full_dtor(static_objs_[i].obj->ty->elem()); d && !d->body) use(d), drain_lazy();
     no_static_pick_ = true;
@@ -8957,6 +9026,31 @@ void Parser::wrap_main_for_statics() {
     Func* sf = internal_func(interner().intern("main.statics"), void_type, {});
     sf->loc = loc;
     Override in_sf(fn_, sf);
+    if (prog_.sharded) {
+        prog_.roots.push_back(rt(HookId::rt_run_atexit_after));
+        sf->body = mk_stmt(StmtKind::Block, loc);
+    } else {
+        static_exit_body(sf, loc);
+    }
+    fn_ = w;
+    Expr* call_main = mk(ExprKind::Call, int_type, loc);
+    call_main->fn = user;
+    for (Var* p : user->params) {
+        Var* v = new_var(p->name, p->ty);
+        v->loc = loc;
+        w->params.push_back(v);
+        w->locals.push_back(v);
+        call_main->args().push_back(var_ref(v, loc));
+    }
+    use(user);
+    use(sf);
+    w->body = block_of({expr_stmt(
+        rt_call(HookId::rt_statics_register, {addr_of(var_ref(static_seq_, loc)), func_address(sf, loc)}, loc), loc
+    ), return_of(call_main, loc)}, loc);
+    prog_.main = statics_main_ = w;
+}
+
+void Parser::static_exit_body(Func* sf, SrcLoc loc) {
     Var* k = new_temp(long_type, loc);
     auto count_down = [&] {
         Stmt* l = mk_stmt(StmtKind::For, loc);
@@ -9020,22 +9114,6 @@ void Parser::wrap_main_for_statics() {
     again->expr = run_handlers(int_lit(0, long_type));
     sb->list().push_back(again);
     sf->body = sb;
-    fn_ = w;
-    Expr* call_main = mk(ExprKind::Call, int_type, loc);
-    call_main->fn = user;
-    for (Var* p : user->params) {
-        Var* v = new_var(p->name, p->ty);
-        v->loc = loc;
-        w->params.push_back(v);
-        w->locals.push_back(v);
-        call_main->args().push_back(var_ref(v, loc));
-    }
-    use(user);
-    use(sf);
-    w->body = block_of({expr_stmt(
-        rt_call(HookId::rt_statics_register, {addr_of(var_ref(static_seq_, loc)), func_address(sf, loc)}, loc), loc
-    ), return_of(call_main, loc)}, loc);
-    prog_.main = statics_main_ = w;
 }
 
 bool Parser::converted_to_defaulted_cmp(Expr*& l, Expr*& r, SrcLoc loc, u8 need) {

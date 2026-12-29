@@ -8,9 +8,14 @@
 #include <glob.h>
 #if defined(__linux__)
 #include <poll.h>
+#include <sched.h>
 #endif
 #include <signal.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <fcntl.h>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -20,6 +25,7 @@
 #include "plugin/load.h"
 #include "front/parser.h"
 #include "ir/lower.h"
+#include "ir/shard_ir.h"
 #include "support/parallel.h"
 #include "support/scan.h"
 #include "support/track.h"
@@ -44,7 +50,11 @@ String drop_ext(StringView path) {
     if (dot != StringView::npos && dot > (sl == StringView::npos ? 0 : sl + 1)) path = path.substr(0, dot);
     return String(path);
 }
-String source_stem(StringView path) { return drop_ext(path.substr(path.rfind('/') + 1)); }
+usize filename_start(StringView path) {
+    usize slash = path.rfind('/');
+    return slash == StringView::npos ? 0 : slash + 1;
+}
+String source_stem(StringView path) { return drop_ext(path.substr(filename_start(path))); }
 
 String make_quote(StringView s) {
     String r;
@@ -246,9 +256,11 @@ struct Options {
     String p1689_file, p1689_target;
     String plugin_out;
     String profile, pgo_train;
+    int shards = 0;
     int opt_level = 0;
     u32 quote_count = 0;
     u32 system_from = 0;
+    bool cache_requested = false, archive_input = false;
     bool level_default = false;
     bool level_given = false;
     bool deps_only = false;
@@ -481,6 +493,7 @@ constexpr Pair<const char*, const char*> help_topics[] = {
      "\tand -Og are -O3)\n"
      "-Os, -Oz\toptimize for size: -O3 without loop unrolling,\n"
      "\tlarge inlining or alignment padding\n"
+     "--shards=<n|auto>\tparallel C++ frontend processes on Linux (1 for unity)\n"
      "-j <n>\tuse <n> threads (default: one per core)\n"
      "--pgo-train=<cmd>\tprofile-guided build: build, run <cmd> ({exe}\n"
      "\tis the program), rebuild with what it measured\n"
@@ -508,6 +521,7 @@ constexpr Pair<const char*, const char*> help_topics[] = {
      "FTLC_CACHE_DIR\tthe cache's directory (default: ~/.cache/ftlc,\n"
      "\tor under $XDG_CACHE_HOME)\n"
      "FTLC_CACHE_SIZE\tthe cache's largest size (default: 2G)\n"
+     "FTLC_SHARDS\tthe default frontend process count (as --shards)\n"
      "FTLC_JOBS\tthe default thread count (as -j)\n"
      "FTLC_UNIT_JOBS\thow many sources of -c or -fsyntax-only compile\n"
      "\tat once (Linux; default: 1)\n"
@@ -844,7 +858,7 @@ bool takes_value(StringView a) {
     return a == "-o" || a == "-x" || a == "-I" || a == "-j" || a == "-l" || a == "-L" || a == "-MF" || a == "-MT" || a == "-MQ"
         || a == "-isystem" || a == "-iquote" || a == "-idirafter" || a == "-D" || a == "-U" || a == "-include"
         || a == "--color" || a == "--colour" || a == "-Xlinker" || a == "-Xassembler" || a == "--param"
-        || a == "--pgo-train" || a == "--embed-directory"
+        || a == "--pgo-train" || a == "--embed-directory" || a == "--shards"
         || (Ftl::target_os_macos && (a == "-arch" || a == "-isysroot"));
 }
 
@@ -864,6 +878,8 @@ bool is_object_path(StringView p) {
 
 Options parse_args(int argc, char** argv) {
     Options o;
+    String shard_arg;
+    if (const char* env = std::getenv("FTLC_SHARDS")) shard_arg = env;
     IsaState isa;
     if (argc < 2) help();
     bool raw_diagnostics = false;
@@ -930,7 +946,10 @@ Options parse_args(int argc, char** argv) {
         else if (a == "-dM") o.dump_macros = true;
         else if (a == "-S") o.assembly = true;
         else if (a == "-fsyntax-only") o.syntax_only = true;
-        else if (a.starts_with("-j") && (a.size() > 2 || i + 1 < argc)) {
+        else if (a.starts_with("--shards=") || (a == "--shards" && i + 1 < argc)) {
+            shard_arg = a == "--shards" ? String(argv[++i]) : a.substr(9);
+            if (shard_arg.empty()) option_error("--shards requires a positive integer or auto");
+        } else if (a.starts_with("-j") && (a.size() > 2 || i + 1 < argc)) {
             const char* n = a.size() > 2 ? a.c_str() + 2 : argv[++i];
             if (!*n || !std::all_of(n, n + std::strlen(n), [](char ch) { return ch >= '0' && ch <= '9'; }))
                 option_error("'-j %s': expected a number of threads", n);
@@ -1245,7 +1264,7 @@ Options parse_args(int argc, char** argv) {
                        a.c_str());
         else if (a[0] == '-' && a.size() > 1) {
             static constexpr StringView known[] = {"--help", "--version", "--fix", "--fix-dry-run", "--time",
-                "--diff-opt", "--cache", "--color", "--diagnostics-format", "--facts", "--emit-ir", "--plugins",
+                "--diff-opt", "--cache", "--color", "--diagnostics-format", "--facts", "--emit-ir", "--plugins", "--shards",
                 "--plugin-trace", "--plugin-out", "--raw-diagnostics", "--all-candidates", "--lib-frames",
                 "--all-warnings", "--pgo-train", "-Wall", "-Wextra", "-Werror", "-Weverything", "-Wperf", "-Winclude",
                 "-ferror-limit", "-fstrict-std", "-march", "-std", "-include", "-pthread"};
@@ -1260,6 +1279,14 @@ Options parse_args(int argc, char** argv) {
     }
     if (o.link.wrapv) Ftl::sanitize.checks &= ~(Ftl::SanSignedOverflow | Ftl::SanShiftBase);
     else if (trapv) Ftl::sanitize.checks |= Ftl::SanSignedOverflow, Ftl::sanitize.abort |= Ftl::SanSignedOverflow;
+    if (!shard_arg.empty() && shard_arg != "auto") {
+        for (char ch : shard_arg) {
+            if (ch < '0' || ch > '9' || o.shards > (INT_MAX - (ch - '0')) / 10)
+                option_error("--shards: expected a positive integer or auto, got '%s'", shard_arg.c_str());
+            o.shards = o.shards * 10 + (ch - '0');
+        }
+        if (!o.shards) option_error("--shards requires a positive integer or auto");
+    }
     if (o.link.hardened && !ssp_given) o.link.ssp_strong = true;
     if (!pic_option.empty() && !o.link.pie && !Ftl::target_os_macos)
         note_no_effect(pic_option + (Ftl::target_can_pie ? " only defines its macros: -pie makes a position-independent executable"
@@ -1375,7 +1402,7 @@ struct TextScan {
     Vec<const Ftl::Plugin::Plugin*> scoped, ticked;
     bool unsure = false;
 };
-TextScan scan_text(StringView src, bool plugins = true) {
+TextScan scan_text(StringView src, bool plugins = true, bool parallel = true) {
     struct Names {
         Vec<const Ftl::Plugin::Plugin*> cands;
         u64 last[4] = {};
@@ -1457,7 +1484,7 @@ TextScan scan_text(StringView src, bool plugins = true) {
     };
     constexpr usize chunk = usize{256} << 10;
     Vec<Part> parts(1);
-    if (n < 4 * chunk || Ftl::jobs() <= 1) {
+    if (!parallel || n < 4 * chunk || Ftl::jobs() <= 1) {
         scan(0, n, parts[0]);
     } else {
         usize k = (n + chunk - 1) / chunk;
@@ -2307,7 +2334,7 @@ void read_objects(const char* path, Vec<Unit>& units, bool runtime = false) {
         StringView m = off < long_names.size() ? long_names.substr(off) : name;
         String member(m.substr(0, m.find(off < long_names.size() ? "/\n" : "/")));
         if (thin && !table) {
-            StringView dir = StringView(path).substr(0, StringView(path).rfind('/') + 1);
+            StringView dir = StringView(path).substr(0, filename_start(path));
             String file = member.starts_with('/') ? member : String(dir) + member;
             one(read_file(file.c_str()), file);
             at += 60;
@@ -2459,8 +2486,7 @@ struct ProviderPass {
         errors = true;
     }
     static String dir_of(StringView path) {
-        usize sl = path.rfind('/');
-        return sl == StringView::npos ? String() : String(path.substr(0, sl + 1));
+        return String(path.substr(0, filename_start(path)));
     }
     void code(StringView text, Ftl::SrcLoc at, Vec<Ftl::Token>& dst) const { Ftl::lex_code(text, at, *lx, dst); }
 
@@ -2903,17 +2929,390 @@ static void report_missed_tail_calls(const ThinVec<Ftl::IR::MustTail>& list) {
     if (lift) diag_set_no_warnings(true);
 }
 
+#if defined(__linux__) && defined(FTL_OS_LINUX)
+// Count only cores in the affinity mask. Stop as soon as the other caps
+// are reached, and retain the job-based limit if topology is unavailable.
+static usize physical_core_limit(usize limit) {
+    Ftl::CpuMask remaining{};
+    if (sched_getaffinity(0, sizeof remaining, reinterpret_cast<cpu_set_t*>(remaining.data()))) return limit;
+    usize count = 0;
+    for (usize w = 0; w < remaining.size(); ++w) {
+        while (remaining[w]) {
+            if (++count == limit) return limit;
+            unsigned bit = std::countr_zero(remaining[w]);
+            char path[96], list[256];
+            std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%u/topology/thread_siblings_list",
+                          unsigned(w * 64 + bit));
+            std::FILE* file = std::fopen(path, "r");
+            if (!file) return limit;
+            bool ok = std::fgets(list, sizeof list, file);
+            std::fclose(file);
+            if (!ok) return limit;
+            auto siblings = Ftl::cpu_list(list);
+            if (!(siblings[w] & (u64{1} << bit))) return limit;
+            for (usize i = w; i < remaining.size(); ++i) remaining[i] &= ~siblings[i];
+        }
+    }
+    return count ? count : limit;
+}
+
+static usize shard_count(const Options& opt, const Vec<Unit>& units) {
+    using namespace Ftl;
+    usize n = units.size();
+    if (n < 2 || opt.shards == 1) return 1;
+    if (!opt.shards) {
+        if (n < 24 || jobs() <= 1) return 1;
+        usize bytes = 0;
+        for (const Unit& u : units) bytes += u.src.size();
+        if (bytes < (usize{512} << 10)) return 1;
+    }
+    // Dependency recording and whole-program plugin hooks need the original frontend.
+    // ODR diagnostics are on by default. Only an explicit request forces unity.
+    if (opt.link.debug || warn_requested(Warn::Perf) || warn_requested(Warn::Odr, true) || warn_requested(Warn::UnusedFunction)
+        || !opt.facts.empty() || opt.archive_input || opt.cache_requested
+        || opt.syntax_only || opt.assembly || opt.emit_ir || opt.preprocess || opt.deps || opt.reactor
+        || opt.fix != FixMode::Off || !Plugin::all().empty() || cache_session || !dropped_members.empty()
+        || !opt.exports.empty()) return 1;
+    return opt.shards ? min<usize>(opt.shards, n) : physical_core_limit(min<usize>(jobs(), min<usize>(16, n / 8)));
+}
+
+// Estimate work without preprocessing or starting threads before fork. Cache
+// direct edges by file identity, then pack inputs into at most count shards
+// with a bounded-cap bin-packing heuristic that reuses loaded headers.
+static Vec<Vec<u32>> partition_units(const Vec<Unit>& units, usize count, bool automatic) {
+    if (count >= units.size()) {
+        Vec<Vec<u32>> groups(units.size());
+        for (u32 i = 0; i < units.size(); ++i) groups[i].push_back(i);
+        return groups;
+    }
+    struct File {
+        usize size;
+        String path;
+        Vec<u32> children;
+        u32 seen = ~0u, config = ~0u;
+    };
+    struct Cost {
+        usize body, headers = 0;
+        Vec<u32> closure;
+    };
+    Vec<Cost> costs(units.size());
+    Vec<File> files;
+    UnorderedMap<String, u32> ids;
+    IncludeFiles search;
+    // Cache the search roots containing each relative directory. Otherwise
+    // every sibling incurs the same series of unsuccessful file lookups.
+    UnorderedMap<String, Vec<usize>> roots;
+    auto resolve = [&](const String& name, bool angle, const String& dir) -> String {
+        if (name[0] == '/') return search.exists(name) ? name : String();
+        if (!angle)
+            if (String p = dir + name; search.exists(p)) return p;
+        String prefix = name.substr(0, filename_start(name));
+        auto [it, fresh] = roots.try_emplace(prefix);
+        if (fresh)
+            for (usize k = 0; k < search.dirs.size(); ++k)
+                if (prefix.empty() || !access((search.dirs[k] + "/" + prefix).c_str(), F_OK))
+                    it->second.push_back(k);
+        for (usize k : it->second) {
+            if (angle && k < search.quote_dirs) continue;
+            if (String p = search.dirs[k] + "/" + name; search.exists(p)) return p;
+        }
+        return {};
+    };
+    auto add_edge = [&](StringView name_sv, bool angle, const String& dir, Vec<u32>& edges) {
+        if (name_sv.empty() || name_sv.find('\n') != StringView::npos) return;
+        String name(name_sv);
+        if (angle && Ftl::builtin_header(name, true)) {
+            auto [it, fresh] = ids.try_emplace("<" + name, u32(files.size()));
+            if (fresh) files.push_back({16384, {}, {}});
+            edges.push_back(it->second);
+            return;
+        }
+        String p = resolve(name, angle, dir);
+        usize size = search.size_of(p);
+        if (!size) return;
+        auto [it, fresh] = ids.try_emplace(search.id_of(p), u32(files.size()));
+        if (fresh) files.push_back({size, std::move(p), {}});
+        edges.push_back(it->second);
+    };
+    auto include = [&](StringView line, const String& dir, Vec<u32>& edges) {
+        usize i = line.find_first_not_of(" \t");
+        if (i == StringView::npos || (line[i] != '"' && line[i] != '<')) return;
+        bool angle = line[i] == '<';
+        usize end = line.find(angle ? '>' : '"', i + 1);
+        if (end != StringView::npos) add_edge(line.substr(i + 1, end - i - 1), angle, dir, edges);
+    };
+    auto scan_header = [&](StringView path, StringView src, Vec<u32>& edges) {
+        String dir(path.substr(0, filename_start(path)));
+        bool block = false;
+        for (usize start = 0; start < src.size();) {
+            usize end = src.find('\n', start);
+            StringView line = src.substr(start, end - start);
+            start = end == StringView::npos ? src.size() : end + 1;
+            bool prefix = true;
+            for (usize i = 0; i < line.size();) {
+                if (block) {
+                    i = line.find("*/", i);
+                    if (i == StringView::npos) break;
+                    i += 2;
+                    block = false;
+                    continue;
+                }
+                if (prefix) i = line.find_first_not_of(" \t\r", i);
+                else i = line.find_first_of("/\"'", i);
+                if (i == StringView::npos) break;
+                if (line.substr(i).starts_with("//")) break;
+                if (line.substr(i).starts_with("/*")) {
+                    i += 2;
+                    block = true;
+                    continue;
+                }
+                char ch = line[i++];
+                if (prefix && ch == '#') {
+                    i = line.find_first_not_of(" \t", i);
+                    if (i == StringView::npos) break;
+                    if (line.substr(i).starts_with("include")) include(line.substr(i + 7), dir, edges);
+                } else if (ch == '"' || ch == '\'') {
+                    while (i < line.size()) {
+                        char c = line[i++];
+                        if (c == ch) break;
+                        if (c == '\\') ++i;
+                    }
+                }
+                prefix = false;
+            }
+        }
+    };
+    u32 config = 0;
+    String buffer;
+    Vec<u32> work;
+    for (u32 i = 0; i < units.size(); ++i) {
+        const Unit& u = units[i];
+        if (search.dirs != u.include_dirs || search.quote_dirs != u.quote_count) {
+            search.dirs = u.include_dirs;
+            search.quote_dirs = u.quote_count;
+            roots.clear();
+            ++config;
+        }
+        Cost& cost = costs[i];
+        // TU source bytes instantiate templates, lower to IR, and serialize,
+        // costing several times more per byte than declarations parsed once.
+        cost.body = u.src.size() * 6 + 16384;
+        work.clear();
+        String dir = u.path.substr(0, filename_start(u.path));
+        for (usize at : u.scan.includes) include(StringView(u.src).substr(at + 8), dir, work);
+        while (!work.empty()) {
+            u32 id = take_back(work);
+            u32 prev = exchange(files[id].seen, i);
+            if (prev == i) continue;
+            if (files[id].config != config && !files[id].path.empty()) {
+                files[id].config = config;
+                const String& path = files[id].path;
+                Vec<u32> children;
+                bool ok = false;
+                buffer.resize_and_overwrite(files[id].size, [&](char* p, usize n) {
+                    ok = read_whole(path.c_str(), p, n, false);
+                    return ok ? n : 0;
+                });
+                if (ok) scan_header(path, buffer, children);
+                files[id].children = std::move(children);
+            }
+            const File& f = files[id];
+            work.insert(work.end(), f.children.begin(), f.children.end());
+            cost.headers += f.size;
+            cost.closure.push_back(id);
+        }
+    }
+    Vec<u32> order = Ftl::iota_order(units.size()), owner(units.size()), trial(units.size());
+    auto solo = [&](u32 i) { return costs[i].body + costs[i].headers; };
+    sort(order, [&](u32 a, u32 b) { return solo(a) != solo(b) ? solo(a) > solo(b) : a < b; });
+    usize words = (files.size() + 63) / 64;
+    Vec<u64> paid(count * words);
+    Vec<usize> load(count);
+    auto pack = [&](usize cap, Vec<u32>& out) -> bool {
+        usize opened = 0;
+        for (u32 i : order) {
+            u32 best_j = ~0u;
+            usize best_add = SIZE_MAX, best_load = SIZE_MAX;
+            for (u32 j = 0; j < opened; ++j) {
+                usize base = load[j] + costs[i].body;
+                if (base > cap) continue;
+                usize add = 0;
+                const u64* bits = paid.data() + j * words;
+                for (u32 h : costs[i].closure)
+                    if (!(bits[h / 64] & (u64{1} << (h % 64)))) {
+                        add += files[h].size;
+                        if (base + add > cap) break;
+                    }
+                usize nxt = base + add;
+                if (nxt <= cap && (add < best_add || (add == best_add && nxt < best_load))) {
+                    best_j = j;
+                    best_add = add;
+                    best_load = nxt;
+                }
+            }
+            if (best_j == ~0u) {
+                if (opened == count) return false;
+                best_j = u32(opened++);
+                load[best_j] = 0;
+                if (words) std::memset(paid.data() + best_j * words, 0, words * sizeof(u64));
+                best_load = solo(i);
+                if (best_load > cap) return false;
+            }
+            out[i] = best_j;
+            load[best_j] = best_load;
+            u64* bits = paid.data() + best_j * words;
+            for (u32 h : costs[i].closure) bits[h / 64] |= u64{1} << (h % 64);
+        }
+        return true;
+    };
+    usize lo = 0, hi = 0;
+    for (u32 i = 0; i < units.size(); ++i) {
+        lo = max(lo, solo(i));
+        hi += costs[i].body;
+    }
+    for (const File& f : files) hi += f.size;
+    usize unity = max(hi, lo);
+    hi = unity;
+    usize ceiling = unity - unity / 3;
+    if (automatic && lo >= ceiling) return {Ftl::iota_order(units.size())};
+    usize tol = max<usize>(1, min<usize>(lo >> 10, 4096));
+    bool found = false;
+    while (hi - lo > tol) {
+        usize mid = lo + (hi - lo) / 2;
+        if (pack(mid, trial)) {
+            owner.swap(trial);
+            found = true;
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    if (automatic && (!found || hi >= ceiling)) return {Ftl::iota_order(units.size())};
+    if (!found && !pack(hi, owner))
+        for (u32 i = 0; i < units.size(); ++i) owner[i] = u32(i % count);
+    Vec<Vec<u32>> groups(count);
+    for (u32 i = 0; i < units.size(); ++i) groups[owner[i]].push_back(i);
+    erase_if(groups, [](const Vec<u32>& g) { return g.empty(); });
+    return groups;
+}
+
+struct ShardProcess {
+    usize index = 0;
+    pid_t pid = -1;
+    int directory = -1, bodies = -1, diagnostics = -1;
+
+    static constexpr int unity = 77;
+    ShardProcess() = default;
+    ShardProcess(const ShardProcess&) = delete;
+    ShardProcess& operator=(const ShardProcess&) = delete;
+    ~ShardProcess() {
+        for (int fd : {directory, bodies, diagnostics}) if (fd >= 0) close(fd);
+    }
+    bool open_files() {
+        auto file = [](const char* name) {
+            int fd = memfd_create(name, MFD_CLOEXEC);
+            if (fd < 0 || fd > 2) return fd;
+            int moved = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+            close(fd);
+            return moved;
+        };
+        directory = file("ftlc-directory");
+        if (directory < 0) return false;
+        bodies = file("ftlc-bodies");
+        if (bodies < 0) return false;
+        diagnostics = file("ftlc-diagnostics");
+        return diagnostics >= 0;
+    }
+    static Span<const u8> map(int& fd) {
+        struct stat st;
+        if (fstat(fd, &st) || st.st_size < 0) Ftl::fatal("missing shard data");
+        if (!st.st_size) {
+            close(exchange(fd, -1));
+            return {};
+        }
+        void* p = mmap(nullptr, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+        close(exchange(fd, -1));
+        if (p == MAP_FAILED) Ftl::fatal("cannot read shard: {}", std::strerror(errno));
+        return {static_cast<const u8*>(p), usize(st.st_size)};
+    }
+    static void unmap(Span<const u8> s) { if (!s.empty()) munmap(const_cast<u8*>(s.data()), s.size()); }
+    bool wait(bool& fallback) {
+        int status = 0;
+        pid_t r;
+        do r = waitpid(pid, &status, 0); while (r < 0 && errno == EINTR);
+        if (r < 0) std::fprintf(stderr, "ftlc: cannot wait for shard %zu: %s\n", index, std::strerror(errno));
+        else if (WIFSIGNALED(status))
+            std::fprintf(stderr, "ftlc: shard %zu terminated by signal %d\n", index, WTERMSIG(status));
+        else if (WIFEXITED(status)) {
+            int code = WEXITSTATUS(status);
+            if (code == unity) fallback = true;
+            if (!code || code == unity) return true;
+            std::fprintf(stderr, "ftlc: shard %zu exited with status %d\n", index, code);
+        }
+        return false;
+    }
+    void replay() {
+        auto failed = [&] { Ftl::fatal("cannot replay shard {} diagnostics: {}", index, std::strerror(errno)); };
+        char buf[4096];
+        if (lseek(diagnostics, 0, SEEK_SET) < 0) failed();
+        for (;;) {
+            ssize_t n = read(diagnostics, buf, sizeof buf);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) failed();
+            if (!n) break;
+            if (std::fwrite(buf, 1, usize(n), stderr) != usize(n) || std::fflush(stderr)) failed();
+        }
+        close(exchange(diagnostics, -1));
+    }
+};
+#endif
+
+static void setup_isa(Options& opt) {
+    using namespace Ftl;
+    set_target_vector_bytes(opt.isa & Avx2 ? 32 : 16);
+    if constexpr (Ftl::target_fma_is_baseline) opt.isa |= Fma;
+    target_isa_bits = opt.isa;
+    target_attr_isa = Ftl::target_is_x64 ? target_attr_isa_x64 : nullptr;
+}
+
+struct Compilation {
+    Options& opt;
+    bool cxx = false;
+    const char* lib_from = nullptr;
+    usize shards = 1;
+    Clock::time_point t0, t1, t2;
+    Ftl::LoopStats l0, l1, l2;
+    Clock::time_point stamp() const {
+        return opt.time_phases || opt.time_json ? Clock::now() : Clock::time_point{};
+    }
+    Ftl::LoopStats loops() const { return opt.time_phases ? Ftl::loop_stats() : Ftl::LoopStats{}; }
+    Vec<Ftl::IR::UndefinedUse> undefined_uses;
+    Vec<Ftl::Plugin::Emitted> emitted;
+    explicit Compilation(Options& o) : opt(o) {}
+    int run(Vec<Unit>* units, const char* object);
+    int emit(Ftl::IR::Module& mod, Ftl::Program* prog, const Vec<String>* names,
+             const Function<void(String, StringView)>& write_deps, Vec<Unit>* units = nullptr);
+};
+
 int compile(Options& opt, Vec<Unit>* units, const char* object) {
+    return Compilation(opt).run(units, object);
+}
+
+int Compilation::run(Vec<Unit>* units, const char* object) {
     Vec<Unit>* front_units = object && units && units->size() == 1 ? nullptr : units;
     using namespace Ftl;
     Ftl::loop_stats_on = opt.time_phases;
-    auto stamp = [timed = opt.time_phases || opt.time_json] { return timed ? Clock::now() : Clock::time_point{}; };
-    auto loops = [&opt] { return opt.time_phases ? Ftl::loop_stats() : Ftl::LoopStats{}; };
-    Ftl::LoopStats l0 = loops();
-    auto t0 = stamp();
+    l0 = loops(), t0 = stamp();
     profiling = opt.pgo != Options::Pgo::None;
-    enable_arena_chunk_prefault();
-    front_end_cache_group(true);
+#if defined(__linux__) && defined(FTL_OS_LINUX)
+    ShardProcess worker;
+    Vec<u32> ids;
+    Vec<Unit> local;
+#endif
+    auto start_frontend = [&] {
+        if (shards == 1) enable_arena_chunk_prefault();
+        front_end_cache_group(true);
+    };
     Vec<u8> main_lines, foreign_main_lines;
     IncludeFiles inc{opt.include_dirs, opt.quote_count};
     diag_set_system_dirs(Vec<String>(opt.include_dirs.begin() + opt.system_from, opt.include_dirs.end()));
@@ -2927,7 +3326,6 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     TextScan spliced;
     bool spliced_known = false;
     const Vec<LineMapEntry>* user_map = nullptr;
-    bool cxx = false;
     bool mixed = false;
     bool deferred = false;
     Vec<u8> unit_langs, unit_common, unit_contracts;
@@ -2949,6 +3347,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         for (const Unit& u : *units)
             if (!u.cxx && !first_c) first_c = &u;
         const Unit& u0 = (*units)[0];
+#if defined(__linux__) && defined(FTL_OS_LINUX)
+        if (!object && u0.cxx && !mixed) shards = shard_count(opt, *units);
+#endif
         opt.x87_long_double = static_cast<Options::Tri>(u0.x87_long_double), opt.zmm = u0.zmm;
         opt.macro_prefix_map = u0.macro_prefix_map;
         if (first_c) {
@@ -2970,7 +3371,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             unit_langs.push_back(u.cxx), unit_common.push_back(u.link.common), unit_contracts.push_back(u.contracts);
             cxx |= u.cxx;
             if (!opt.level_given) opt.opt_level = max(opt.opt_level, u.opt_level);
-            u.scan = scan_text(u.src, false);
+            u.scan = scan_text(u.src, false, shards == 1);
             opt.isa |= pragma_program_isa(u.src, u.isa, u.scan.pragmas);
             if (u.strict_std) Ftl::lex_options.strict_std = true, opt.strict_std = true;
             if (u.cxx26) Ftl::lex_options.cxx26 = true;
@@ -2980,6 +3381,90 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         }
         code_flags(opt);
         opt.input = (u0.shown.empty() ? u0.path : u0.shown).c_str();
+#if defined(__linux__) && defined(FTL_OS_LINUX)
+        if (shards > 1) {
+            // Nothing above this point starts the pool or the chunk prefetcher.
+            auto begin = stamp();
+            auto groups = partition_units(*units, shards, !opt.shards);
+            shards = groups.size();
+            if (opt.time_phases)
+                std::fprintf(stderr, "  shard partition: %.1f us\n",
+                             std::chrono::duration<double, std::micro>(stamp() - begin).count());
+            if (shards > 1) {
+                Vec<ShardProcess> processes(shards);
+                bool failed = false, fallback = false;
+                for (auto& child : processes)
+                    if (!child.open_files()) {
+                        if (opt.shards) fatal("cannot create shard files: {}", std::strerror(errno));
+                        fallback = true;
+                        break;
+                    }
+                std::fflush(nullptr);
+                for (usize j = 0; !fallback && j < shards; ++j) {
+                    auto& child = processes[j];
+                    child.index = j;
+                    child.pid = fork();
+                    if (child.pid < 0) {
+                        if (!opt.shards) {
+                            fallback = true;
+                            break;
+                        }
+                        std::fprintf(stderr, "ftlc: cannot fork shard: %s\n", std::strerror(errno));
+                        failed = true;
+                        break;
+                    }
+                    if (child.pid) continue;
+                    set_jobs(1);
+                    if (dup2(child.diagnostics, 2) < 0) {
+                        std::fprintf(stderr, "ftlc: cannot redirect shard diagnostics: %s\n", std::strerror(errno));
+                        _exit(1);
+                    }
+                    worker.index = child.index;
+                    worker.pid = 0;
+                    worker.directory = exchange(child.directory, -1);
+                    worker.bodies = exchange(child.bodies, -1);
+                    processes.clear();
+                    ids = std::move(groups[j]);
+                    parse_setup.global_tu_ids = &ids;
+                    unit_langs.clear(), unit_common.clear(), unit_contracts.clear();
+                    for (u32 i : ids) {
+                        Unit& u = (*units)[i];
+                        unit_langs.push_back(u.cxx), unit_common.push_back(u.link.common), unit_contracts.push_back(u.contracts);
+                        local.push_back(std::move(u));
+                    }
+                    units = front_units = &local;
+                    Unit& first = local.front();
+                    opt.input = (first.shown.empty() ? first.path : first.shown).c_str();
+                    break;
+                }
+                if (worker.pid != 0) {
+                    for (auto& child : processes)
+                        if (child.pid > 0 && !child.wait(fallback)) failed = true;
+                    if (!fallback || failed)
+                        for (auto& child : processes) if (child.pid > 0) child.replay();
+                    if (failed) return 1;
+                    if (fallback) shards = 1;
+                }
+                if (worker.pid != 0 && shards > 1) {
+                    t1 = stamp(), l1 = loops();
+                    enable_arena_chunk_prefault();
+                    setup_isa(opt);
+                    Vec<IR::FlatShardView> views;
+                    for (auto& child : processes)
+                        views.push_back({ShardProcess::map(child.directory), ShardProcess::map(child.bodies)});
+                    u64 directory_ns = 0;
+                    IR::Module mod = IR::merge_shard_irs(views, undefined_uses, opt.time_phases ? &directory_ns : nullptr);
+                    if (opt.time_phases)
+                        std::fprintf(stderr, "  shard directory: %.1f us\n", double(directory_ns) / 1000);
+                    for (auto v : views) ShardProcess::unmap(v.directory), ShardProcess::unmap(v.bodies);
+                    t2 = stamp(), l2 = loops();
+                    lib_from = "shards";
+                    return emit(mod, nullptr, nullptr, {});
+                }
+            }
+        }
+#endif
+        start_frontend();
         every_header = !pull_units(*units, plan, main_lines);
         bool may = any_of(plan.units, [](const auto& u) { return u.intrinsics; });
         if (may && !every_header) spliced = scan_text(plan.text), spliced_known = true;
@@ -3014,6 +3499,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         parse_setup.main_lines = &main_lines;
         parse_setup.foreign_lines = &foreign_main_lines;
     } else {
+        start_frontend();
         cxx = input_lang(opt, opt.input) == Options::Lang::Cxx;
         if (opt.strict_ansi & (cxx ? 2 : 1)) opt.predefs.insert(0, "#define __STRICT_ANSI__ 1\n");
         String head = opt.predefs, isa_lines;
@@ -3075,7 +3561,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     PreludeSelection sel = prelude_selection(src, spliced_known ? &spliced : nullptr, cxx || mixed);
     sel.all |= every_header;
     auto [img, img_size] = library_image();
-    const char* lib_from = Ftl::debug_env().libimage ? "image (FTLC_LIBIMAGE)" : "image (embedded)";
+    lib_from = Ftl::debug_env().libimage ? "image (FTLC_LIBIMAGE)" : "image (embedded)";
     LibraryLoad load;
     bool from_image = load_library_image(img, img_size, cxx, opt.strict_std, sel.headers, sel.all, lx, load,
                                          !Ftl::debug_env().libimage);
@@ -3213,13 +3699,10 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         MacroStarts(const MacroStarts&) = delete;
         MacroStarts& operator=(const MacroStarts&) = delete;
     } macro_starts_guard(&lx.macro_at);
-    auto t1 = stamp();
-    Ftl::LoopStats l1 = loops();
+    t1 = stamp();
+    l1 = loops();
 
-    set_target_vector_bytes(opt.isa & Avx2 ? 32 : 16);
-    if constexpr (Ftl::target_fma_is_baseline) opt.isa |= Fma;
-    target_isa_bits = opt.isa;
-    target_attr_isa = Ftl::target_is_x64 ? target_attr_isa_x64 : nullptr;
+    setup_isa(opt);
     load_dirs = front_units ? (*units)[0].include_dirs : opt.quote_dirs;
     load_unit_dirs.clear();
     if (units && units->size() > 1)
@@ -3231,7 +3714,8 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (!object && !lx.plugins_used.empty())
         emitters = Plugin::with_hook(lx.plugins_used, true);
     Plugin::whole_program = !object;
-    parse_setup.main_optional = opt.assembly || object || opt.reactor;
+    parse_setup.main_optional = shards > 1 || opt.assembly || object || opt.reactor;
+    parse_setup.sharded = shards > 1;
     Program prog = parse(lx, user_start, cxx);
     if (opt.test_crash == 1) raise(SIGSEGV);
     if (opt.test_crash == 2) Ftl::fatal("internal: a check failed (--test-crash=internal)");
@@ -3250,8 +3734,8 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         include_report(h_files, h_edges, user_map, cxx);
     }
     front_end_cache_group(false);
-    auto t2 = stamp();
-    Ftl::LoopStats l2 = loops();
+    t2 = stamp();
+    l2 = loops();
     auto object_deps = [&] {
         if (opt.dep_file.empty() && drop_ext(object) + ".d" == object) return;
         write_deps((opt.dep_target.empty() ? make_quote(object) : opt.dep_target) + ": " + make_quote(opt.input), deps,
@@ -3291,11 +3775,10 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             prog.host_names[*it][2] = interner().intern(name) + 1;
             if (!contains(prog.roots, *it)) prog.roots.push_back(*it);
         }
-    if (!prog.main && !opt.assembly && !opt.reactor) fatal("undefined reference to 'main'");
-    if (!prog.main)
+    if (shards == 1 && !prog.main && !opt.assembly && !opt.reactor) fatal("undefined reference to 'main'");
+    if (shards == 1 && !prog.main)
         for (Func* f : prog.funcs)
             if (f->body && !f->runtime && !f->lazy && !f->dispatcher && !f->implicit) prog.roots.push_back(f);
-    Vec<Plugin::Emitted> emitted;
     if (!emitters.empty() && !opt.emit_ir) {
         bool lift = Plugin::link_warnings && diag_no_warnings();
         if (lift) diag_set_no_warnings(false);
@@ -3304,12 +3787,19 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         if (diag_errors()) diag_finish();
     }
 
+#if defined(__linux__) && defined(FTL_OS_LINUX)
+    // Section placement needs all winners. Deferred diagnostics need the
+    // original line map, as do debug information and source facts.
+    // Ambiguous union images must retain their frontend-local function IDs.
+    if (shards > 1 && (!prog.section_vars.empty() || prog.deferred_asm_error || prog.ambiguous_union || prog.needs_unity))
+        _exit(ShardProcess::unity);
+#endif
     IR::LowerOptions lo;
     lo.lifetime_marks = opt.opt_level > 0;
     lo.strict_aliasing = opt.link.strict_aliasing && !lx.may_alias;
     lo.debug = opt.link.debug || !opt.facts.empty();
     lo.debug_vars = opt.link.debug && opt.opt_level == 0;
-    lo.call_scan = opt.opt_level == 0;
+    lo.call_scan = shards == 1 && opt.opt_level == 0;
     lo.nonnull = opt.opt_level >= 2 && !sanitize.checks && opt.link.delete_null_checks;
     Vec<String> unit_names;
     if (units && units->size() > 1) {
@@ -3323,16 +3813,38 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     }
     UnorderedSet<const Func*> reached;
     if (warn_on(Warn::UnusedFunction)) lo.reached = &reached;
-    Vec<IR::UndefinedUse> undefined_uses;
     lo.undefined = &undefined_uses;
-    lo.link = !opt.assembly;
+    lo.link = shards == 1 && !opt.assembly;
     IR::Module mod = IR::lower(prog, lo);
+    if (lo.reached) report_unused_functions(prog, reached);
+#if defined(__linux__) && defined(FTL_OS_LINUX)
+    if (shards > 1) {
+        auto begin = stamp();
+        IR::serialize_shard_ir(mod, worker.directory, worker.bodies);
+        if (opt.time_phases)
+            std::fprintf(stderr, "  shard %zu (%zu TUs) serialize: %.1f us\n", worker.index, ids.size(),
+                         std::chrono::duration<double, std::micro>(stamp() - begin).count());
+        diag_summary();
+        std::fflush(nullptr);
+        _exit(diag_errors() ? 1 : 0);
+    }
+#endif
+    if (undefined_uses.empty()) release_ast();
+
+    return emit(mod, &prog, lo.units, [&](String rule, StringView named) {
+        write_deps(std::move(rule), deps, named);
+    }, units);
+}
+
+int Compilation::emit(Ftl::IR::Module& mod, Ftl::Program* prog, const Vec<String>* names,
+                      const Function<void(String, StringView)>& write_deps, Vec<Unit>* units) {
+    using namespace Ftl;
     if (opt.pgo != Options::Pgo::None) {
         String path = opt.profile.empty() ? opt.output + ".ftlprof" : opt.profile;
         if (String cwd = current_dir(); !path.starts_with("/") && !cwd.empty()) path = cwd + "/" + path;
         struct stat st;
         if (stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode))
-            path += "/" + opt.output.substr(opt.output.rfind('/') + 1) + ".ftlprof";
+            path += "/" + opt.output.substr(filename_start(opt.output)) + ".ftlprof";
         if (opt.pgo == Options::Pgo::Generate) IR::instrument_profile(mod, path);
         else {
             using enum IR::ProfileUse::State;
@@ -3357,8 +3869,6 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             }
         }
     }
-    if (lo.reached) report_unused_functions(prog, reached);
-    if (undefined_uses.empty()) release_ast();
     auto t3 = stamp();
     Ftl::LoopStats l3 = loops();
 
@@ -3381,7 +3891,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     co.frame_pointer = opt.link.frame_pointer;
     co.pie = opt.link.pie;
     Backend::Executable exe(co);
-    bool inline_notes = opt.opt_level > 0 && warn_on(Warn::Perf);
+    bool inline_notes = prog && opt.opt_level > 0 && warn_on(Warn::Perf);
     if (inline_notes) IR::collect_inline_notes(true);
     bool facts = !opt.facts.empty() && !opt.emit_ir;
     static Backend::FuncMemo memo;
@@ -3401,7 +3911,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (exe.memo_on && memo.verify)
         std::fprintf(stderr, "ftlc: runtime memo: %zu functions verified\n", memo.hits.load());
     if (facts) IR::Facts::write(opt.facts, mod, opt.opt_level);
-    if (inline_notes) report_inline_notes(prog, IR::take_inline_notes());
+    if (inline_notes) report_inline_notes(*prog, IR::take_inline_notes());
     for (const IR::Function* f : mod.funcs)
         if (u64 at = f->asm_impossible_at)
             error(SrcLoc{u32(at >> 24), u32(at & 0xffffff)}, "{}", asm_invalid_message(at));
@@ -3412,8 +3922,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (!undefined_uses.empty()) {
         erase_if(undefined_uses, [](const IR::UndefinedUse& u) { return !u.irf->undefined_called; });
         if (!undefined_uses.empty() && !opt.assembly) {
-            link_again(prog, undefined_uses);
-            IR::report_undefined(prog, undefined_uses, lo.units);
+            if (!prog) fatal("undefined reference to '{}'", undefined_uses.front().irf->name);
+            link_again(*prog, undefined_uses);
+            IR::report_undefined(*prog, undefined_uses, names);
         }
         release_ast();
     }
@@ -3453,8 +3964,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         else write_whole(opt.output, listing);
         if (opt.deps) {
             String named = opt.output_set && opt.output != "-" ? opt.output : source_stem(opt.input) + ".o";
-            write_deps((!opt.dep_target.empty() ? opt.dep_target : make_quote(named)) + ": " + make_quote(opt.input), deps,
-                       named);
+            write_deps((!opt.dep_target.empty() ? opt.dep_target : make_quote(named)) + ": " + make_quote(opt.input), named);
         }
         diag_summary();
         return 0;
@@ -3492,7 +4002,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             if (units)
                 for (const Unit& u : *units) d += " \\\n " + make_quote(u.shown.empty() ? u.path : u.shown);
             else d += " \\\n " + make_quote(opt.input);
-            write_deps(std::move(d), deps, opt.output);
+            write_deps(std::move(d), opt.output);
         }
     }
     auto t5 = stamp();
@@ -3500,7 +4010,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     if (opt.time_json) {
         auto s = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<f64>(b - a).count(); };
         std::fprintf(
-            stderr, "{\"lex\": %.6f, \"parse\": %.6f, \"lower\": %.6f, \"optimize\": %.6f, \"codegen\": %.6f, \"total\": %.6f}\n",
+            stderr, shards > 1 ?
+                "{\"shard_fork\": %.6f, \"shard_merge\": %.6f, \"profile\": %.6f, \"optimize\": %.6f, \"codegen\": %.6f, \"total\": %.6f}\n" :
+                "{\"lex\": %.6f, \"parse\": %.6f, \"lower\": %.6f, \"optimize\": %.6f, \"codegen\": %.6f, \"total\": %.6f}\n",
             s(t0, t1), s(t1, t2), s(t2, t3), s(t3, t4), s(t4, t5), s(t0, t5)
         );
     }
@@ -3520,15 +4032,16 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             f64 t;
             Ftl::LoopStats a, b;
         } phases[] = {
-            {"lex + preprocess", us(t0, t1), l0, l1},
-            {"parse + sema", us(t1, t2), l1, l2},
-            {"lower to IR", us(t2, t3), l2, l3},
+            {shards > 1 ? "shard_fork" : "lex + preprocess", us(t0, t1), l0, l1},
+            {shards > 1 ? "shard_merge" : "parse + sema", us(t1, t2), l1, l2},
+            {shards > 1 ? "profile" : "lower to IR", us(t2, t3), l2, l3},
             {"optimize + codegen", us(t3, t4), l3, l4},
             {"write object", us(t4, t5), l4, l5}
         };
         std::fprintf(
             stderr, "%sftlc --time%s  %s%s, -O%s, library from %s%s\n", B, R, D, opt.input, opt.opt_level == 2 ? "s" : opt.opt_level ? "3" : "0", lib_from, R
         );
+        if (shards > 1) std::fprintf(stderr, "  %zu frontend shards\n", shards);
         for (const Phase& p : phases) {
             f64 frac = total > 0 ? p.t / total : 0;
             int bar = int(frac * 24 + 0.5);
@@ -3710,13 +4223,14 @@ int main_on_large_stack(int argc, char** argv) {
     Options opt = parse_args(wp.argc, wp.argv);
 #if defined(__ftl_windows__)
     if (opt.output_set && !opt.compile_only && !opt.assembly && !opt.preprocess && !opt.syntax_only
-        && opt.output.find('.', opt.output.rfind('/') + 1) == String::npos && !opt.output.starts_with("/dev/")
+        && opt.output.find('.', filename_start(opt.output)) == String::npos && !opt.output.starts_with("/dev/")
         && opt.output != "NUL")
         opt.output += ".exe";
 #endif
     catch_crashes(opt.inputs);
     if (wp.source_dep_target && opt.deps && opt.input)
         opt.dep_target = make_quote(source_stem(opt.input) + ".o");
+    opt.cache_requested = cache_flag == 1;
     BuildCache::Config cache_cfg = BuildCache::config(cache_flag);
     Hash128 key, pack_key;
     if (cache_cfg.enabled && cache_key(opt, argc, argv, cache_cfg, key, pack_key)) {
@@ -4040,6 +4554,7 @@ int compile_main(Options& opt) {
         if (!is_object_path(in)) units.push_back(unit_from_source(opt, in, &opt.include_dirs, k)), units.back().fresh = sources = true;
         else if (first_mention(in)) read_objects(in, units);
     }
+    opt.archive_input = !archives.empty() || any_of(units, &Unit::member);
     select_members(units);
     if (opt.level_default) {
         int objects = -1;

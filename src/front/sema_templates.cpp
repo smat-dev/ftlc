@@ -1942,7 +1942,10 @@ bool Parser::direct_init_parens(usize k) {
 }
 
 bool Parser::var_template_body(TemplateDef* td, usize eq) {
-    while (is_ident(S_constexpr) || is_ident(S_inline) || is(Tok::KwStatic) || is_ident(S_constinit)) next();
+    while (is_ident(S_constexpr) || is_ident(S_inline) || is(Tok::KwStatic) || is_ident(S_constinit)) {
+        if (is(Tok::KwStatic)) td->is_static = true;
+        next();
+    }
     td->pos = pos_;
     td->var_init = eq + 1;
     pos_ = eq;
@@ -2113,6 +2116,7 @@ bool Parser::after_typename(usize k) {
 }
 
 void Parser::template_decl(TemplateDef* pre) {
+    usize header = pos_;
     SrcLoc loc = peek().loc();
     auto class_body_after = [&](usize j) {
         usize k = j + 2 + (toks_[j + 2].kind == Tok::Ident && (toks_[j + 2].sym == S_final));
@@ -2427,6 +2431,17 @@ void Parser::template_decl(TemplateDef* pre) {
         }
         return;
     }
+    // Repeated external definitions share their primary and instance cache.
+    // Keep private definitions and forward declarations local to each TU.
+    auto declare_primary = [&] {
+        if (tu_main_lines_ && !pre && !td->class_fwd && !td->is_static && !td->runtime && !td->outer && !td->owner
+            && !depth() && !internal_ns(td->ns) && in_tu_main(loc)) {
+            auto [it, fresh] = tu_primary_templates_.try_emplace((u64(td->ns) << 32) | td->name, header, td);
+            if (!fresh && it->second.first < tu_start_ && tu_first_difference(it->second.first, header, td->is_var) == SIZE_MAX)
+                td = it->second.second;
+        }
+        declare(td->name, EntryKind::Template, td, 0, loc);
+    };
     if ((is(Tok::KwClass) || is(Tok::KwStruct) || is_ident(S_union)) && peek(1).kind == Tok::Ident
         && (peek(2).kind == Tok::LBrace || peek(2).kind == Tok::Colon || peek(2).kind == Tok::Semi
             || (is_ident(S_final, 2) && (peek(3).kind == Tok::LBrace || peek(3).kind == Tok::Colon)))) {
@@ -2461,7 +2476,7 @@ void Parser::template_decl(TemplateDef* pre) {
             return;
         }
         td->class_fwd = fwd;
-        declare(td->name, EntryKind::Template, td, 0, loc);
+        declare_primary();
         return;
     }
     if (var_template_spec(td)) return;
@@ -2473,7 +2488,7 @@ void Parser::template_decl(TemplateDef* pre) {
             old->pos = td->pos, old->var_init = td->var_init, old->params = td->params;
             return;
         }
-        if (!earlier_unit_template(td)) declare(td->name, EntryKind::Template, td, 0, loc);
+        if (!earlier_unit_template(td)) declare_primary();
         return;
     }
     usize invented = pre ? 0 : append_abbreviated(td);
@@ -6540,6 +6555,7 @@ Func* Parser::instantiate_func(TemplateDef* td, const Vec<TArg>& args) {
         f->lazy = arena().make<LazyBody>(pos_, params, std::move(b));
         if (td->deleted && interner().name(f->method).starts_with("operator ")) deleted_convs_.insert(f);
         f->inst_depth = inst_depth;
+        if (prog_.sharded) link_args_[f] = args;
         td->func_inst.emplace(std::move(key), f), ++td->func_epoch;
         f->on_placeholders = pattern_undo.v && any_dependent(args);
         f->tmpl_inst = true;
@@ -6548,6 +6564,7 @@ Func* Parser::instantiate_func(TemplateDef* td, const Vec<TArg>& args) {
     }
     decl_types_lazy_ = !td->runtime;
     DeclSpec ds = decl_spec();
+    bool internal = ds.static_kw;
     u32 name;
     Vec<Var*> params;
     Type* ty = declarator(ds, &name, &params);
@@ -6607,6 +6624,7 @@ Func* Parser::instantiate_func(TemplateDef* td, const Vec<TArg>& args) {
     f->declared_inline = ds.is_inline;
     declaration_attrs(f, decl_from);
     if (td->def) declaration_attrs(f, def_from, SIZE_MAX);
+    if (internal || ds.static_kw) f->attrs |= FnAttr::Internal;
     f->tmpl_inst = true;
     set_defaults(f, params);
     usize def_contracts = exchange(last_contracts_, 0);
@@ -6615,6 +6633,7 @@ Func* Parser::instantiate_func(TemplateDef* td, const Vec<TArg>& args) {
     f->lazy = arena().make<LazyBody>(pos_, params, std::move(b));
     prog_.funcs.push_back(f);
     f->inst_depth = inst_depth;
+    if (prog_.sharded) link_args_[f] = args;
     td->func_inst.emplace(std::move(key), f), ++td->func_epoch;
     f->on_placeholders = pattern_undo.v && any_dependent(args);
     f->inst_of = td;
@@ -9686,7 +9705,7 @@ void Parser::parse_lazy_body(Func* f) {
         return;
     }
     if (!f->lazy && !(f->cls && !f->spec_declared && attach_out_of_line(f))) {
-        if (tu_main_lines_ && f->cls && f->cls->is_struct() && f->cls->sd->tmpl && !f->body && !f->spec_declared)
+        if ((tu_main_lines_ || prog_.sharded) && f->cls && f->cls->is_struct() && f->cls->sd->tmpl && !f->body && !f->spec_declared)
             decl_only_members_.push_back(f);
         return;
     }
@@ -9752,6 +9771,14 @@ void Parser::drain_lazy() {
             lazy_queue_.pop_back();
             if (!f->body) parse_lazy(f);
         }
+        // A symbolic address needs its definition even when this shard
+        // never calls through the corresponding function pointer.
+        if (prog_.sharded)
+            while (address_bodies_ < func_by_id_.size()) {
+                Func* f = func_by_id_[address_bodies_++];
+                if (!f->body && f->lazy && !f->queued) use(f);
+            }
+        if (prog_.sharded) export_targets();
         finish_polymorphism();
         if (big_zero_fill_ && !prog_.memset) prog_.memset = rt("memset");
     } while (!lazy_queue_.empty() || build_fn_dispatchers() || run_static_inits() || use_crtp_members());

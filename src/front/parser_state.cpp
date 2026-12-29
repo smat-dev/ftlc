@@ -1287,10 +1287,11 @@ const Entry* Parser::lookup_global_entry(const Vec<Entry>& st) const {
     return nullptr;
 }
 
-Type* Parser::qualified_class_before(usize k) const {
+Type* Parser::qualified_class_before(usize k, usize* start) const {
     usize s = k;
     while (s >= pos_ + 2 && toks_[s - 1].kind == Tok::ColonColon && toks_[s - 2].kind == Tok::Ident) s -= 2;
     if (s >= pos_ + 1 && toks_[s - 1].kind == Tok::ColonColon) --s;
+    if (start) *start = s;
     usize end;
     int q = qual_chain(s - pos_, &end);
     if (end < k - pos_ && toks_[pos_ + end].kind == Tok::Ident) {

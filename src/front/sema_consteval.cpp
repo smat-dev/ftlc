@@ -1037,6 +1037,7 @@ struct ConstEval {
     }
     bool relocate(Var* v, u32 b) {
         for (const Var::Reloc& r : v->crelocs()) {
+            if (r.kind != IR::SymKind::None) continue;
             if (r.string_index < 0 && (!r.target || (r.target == v && !v->global))) return fail(), false;
             i64 s = reloc_value(r);
             if (!ok) return false;
@@ -2936,16 +2937,25 @@ bool Parser::image_relocs(ConstEval& ev, u32 b, Type* t, Var* self, const Vec<u3
     for (u32 off : ptrs) {
         i64 ptr;
         bool null_only = off & null_only_offset, in_union = off & union_offset;
-        if constexpr (target_ptr_size == 4)
-            if (off & fn_offset) {
-                off &= ~(union_offset | fn_offset);
-                if (in_union || off + 4 > img.size()) continue;
-                ptr = ConstEval::get_ptr(img.data() + off);
+        if ((target_ptr_size == 4 || prog_.sharded) && (off & fn_offset)) {
+            off &= ~(union_offset | fn_offset);
+            if (off + target_ptr_size > img.size()) continue;
+            ptr = ConstEval::get_ptr(img.data() + off);
+            if (in_union) {
+                // The byte image alone cannot distinguish an inactive pointer
+                // from an integer with the same bits. Keep local IDs in unity.
+                if (prog_.sharded && func_of_id(ptr)) prog_.ambiguous_union = true;
+                continue;
+            }
+            if constexpr (target_ptr_size == 4) {
                 if (ConstEval::blk_of(ptr) < ev.mem.size()) return false;
                 u32 id = u32(ptr);
                 std::memcpy(img.data() + off, &id, 4);
-                continue;
             }
+            if (prog_.sharded && func_of_id(ptr))
+                relocs.push_back({off, -1, nullptr, 0, IR::SymKind::FuncPtr, target_ptr_size});
+            continue;
+        }
         off &= ~(null_only_offset | union_offset);
         if (off + target_ptr_size > img.size()) return false;
         ptr = ConstEval::get_ptr(img.data() + off);
@@ -3002,7 +3012,7 @@ bool Parser::pointer_offsets(Type* t, u32 base, Vec<u32>& out) {
         case TypeKind::Ptr:
         case TypeKind::Ref:
             if (t->base->kind != TypeKind::Func) out.push_back(base);
-            else if constexpr (target_ptr_size == 4) out.push_back(base | fn_offset);
+            else if (target_ptr_size == 4 || prog_.sharded) out.push_back(base | fn_offset);
             return true;
         case TypeKind::String:
             for (u32 k = 0; k < t->size / 8; ++k) out.push_back((base + 8 * k) | null_only_offset);

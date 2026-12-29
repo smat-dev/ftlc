@@ -1682,6 +1682,7 @@ Expr* Parser::unary_full() {
                         && peek(q + 4).kind != Tok::ColonColon))
                 && peek(q + 2).kind != Tok::Caret
                 && !is_ident(S_decltype, 1) && !is_ident(S___typeof__, 1) && !is_ident(S___typeof, 1)
+                && !is_ident(S__BitInt, 1) && !is_ident(S__Atomic, 1)
                 && !is_ident(S_typeof, 1) && !member_ptr_declarator_ahead(q + 2))
                 break;
         }
@@ -4844,7 +4845,7 @@ Expr* Parser::primary_full() {
         static const u32 sym_cancel = interner().intern("__ftl_co_cancel_t");
         if (const Entry* ce = lookup_in(0, sym_cancel); ce && ce->kind == EntryKind::Type) {
             Expr* cancel = bin(ExprKind::Eq, int_type, var_ref(exc_type_, loc),
-                               int_lit(exc_type_id(static_cast<Type*>(ce->p)), int_type, loc));
+                               symbol_lit(IR::SymKind::ExcTypeId, exc_type_id(static_cast<Type*>(ce->p)), int_type, loc));
             Expr* any = bin(ExprKind::Add, int_type, var_ref(exc_active_, loc), var_ref(exc_parked_, loc));
             v = bin(ExprKind::Sub, int_type, v, bin(ExprKind::LogAnd, int_type, cancel, any));
         }
@@ -5412,7 +5413,7 @@ Expr* Parser::exception_ptr_call(StringView name, Type* pt, Type* et, Vec<Expr*>
         seq = comma(
             seq, assign(member(var_ref(r, loc), member_off(pt, HookId::exc_obj), ptr(void_type)), cast(var_ref(p, loc), ptr(void_type)))
         );
-        seq = comma(seq, assign(member(var_ref(r, loc), member_off(pt, HookId::exc_type), int_type), int_lit(exc_type_id(t), int_type, loc)));
+        seq = comma(seq, assign(member(var_ref(r, loc), member_off(pt, HookId::exc_type), int_type), symbol_lit(IR::SymKind::ExcTypeId, exc_type_id(t), int_type, loc)));
     }
     temp_dtor(r);
     return comma(seq, var_ref(r, loc));

@@ -5,6 +5,7 @@
 #include <bit>
 
 #include "support/common.h"
+#include "ir/link.h"
 #include "arch/x64/isa_bits.h"
 
 namespace Ftl::IR {
@@ -197,7 +198,7 @@ struct alignas(64) Inst {
     bool int_addr : 1 = false;
     bool call_copy : 1 = false;
     bool musttail : 1 = false;
-    bool spare : 1 = false;
+    bool sym_const : 1 = false;
     bool fresh = false;
     bool lifetime = false;
     u8 tbaa = 0;
@@ -499,6 +500,7 @@ struct Function {
     u32 align = 0;
     u16 attrs = 0;
     u16 dispatch_targets = 0;
+    u32 inline_id = ~0u;
     Ty ret_ty = Ty::None;
     bool is_runtime = false;
     bool c_runtime = false;
@@ -519,7 +521,6 @@ struct Function {
     bool always_inline = false;
     bool raises_isa = false;
     bool byte_loop = false;
-    u32 inline_id = ~0u;
     bool o0_vector = false;
     bool calls_setjmp = false;
     bool never_entered = false;
@@ -828,6 +829,21 @@ template <class Pred>
     return false;
 }
 
+// Directory metadata lives only in frontend workers and during linking.
+struct ShardBody : Function {
+    InitOrder init_order{};
+    SymKind dispatch_kind = SymKind::None;
+    bool throws_direct = false, throw_barrier = false, init_part = false;
+};
+
+struct ShardFunction : ShardBody {
+    StringView link_key;
+    u64 link_order;
+    i32 link_owner = -1;
+    Linkage linkage = Linkage::Internal;
+    Function* init_hook = nullptr;
+};
+
 struct Global {
     String name;
     Vec<u8> data;
@@ -841,6 +857,8 @@ struct Global {
         i32 string_index;
         i32 global_index = -1;
         i64 addend = 0;
+        i32 sym_id = -1;
+        u8 width = 0;
     };
     Vec<Reloc> relocs;
 };
@@ -859,7 +877,33 @@ struct AsmFix {
     char kind;
 };
 
+struct ShardMeta {
+    struct Object {
+        StringView key;
+        u64 order;
+        i32 owner;
+        Linkage linkage;
+        bool undefined;
+        u8 init;
+    };
+    Vec<Object> objects;
+    Vec<Pair<i32, Function*>> local_statics;
+    Vec<SymIdDef> symbols;
+    Vec<u64> string_order;
+    struct Arm {
+        Function* dispatcher;
+        Function* helper;
+        i32 sym;
+    };
+    Vec<Arm> arms;
+    Vec<Pair<i32, Function*>> finalizers;
+    Vec<CatchMatch> matches;
+    Vec<CastRequest> casts;
+    Vec<Function*> roots;
+};
+
 struct Module {
+    Unique<ShardMeta> shard;
     Vec<Function*> funcs;
     Unique<UnorderedMap<const Function*, Vec<AsmFix>>> asm_fixes;
     Vec<Global> globals;

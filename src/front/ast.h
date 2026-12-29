@@ -3,6 +3,7 @@
 
 #pragma once
 #include "plugin/plugin.h"
+#include "ir/link.h"
 #include "support/common.h"
 #include "targets.h"
 
@@ -476,8 +477,11 @@ struct Var {
         i32 string_index;
         Var* target = nullptr;
         i64 addend = 0;
+        IR::SymKind kind = IR::SymKind::None;
+        u8 width = 0;
     };
     struct Rare {
+        IR::LinkInfo* symbol = nullptr;
         struct Func* cleanup = nullptr;
         Var* bf_obj = nullptr;
         const struct Field* bf = nullptr;
@@ -546,8 +550,9 @@ struct Expr {
         bool in_union = false;
         bool op_by_name;
     };
-    bool moved = false;
-    bool vec_elem = false;
+    bool moved : 1 = false;
+    bool vec_elem : 1 = false;
+    IR::SymKind sym_kind = IR::SymKind::None;
     SrcLoc loc;
     Type* ty;
     union {
@@ -686,6 +691,7 @@ struct Func {
     bool in_class : 1 = false, dispatcher : 1 = false, fp_thunk : 1 = false, vol_locals : 1 = false;
     bool uses_alloca : 1 = false, always_inline : 1 = false, conv_by_name : 1 = false, is_friend : 1 = false;
     bool has_packs : 1 = false, rt_vol : 1 = false, wrapper_dispatch : 1 = false, ce_memo_yes : 1 = false, ce_memo_no : 1 = false;
+    bool explicit_inst : 1 = false;
     u16 attrs = 0;
     u32 req_pos = 0;
     Type* ty;
@@ -717,8 +723,11 @@ struct Func {
     Var* va = nullptr;
     void* lower_node = nullptr;
     struct Rare {
+        IR::LinkInfo* symbol = nullptr;
         u32 c_ext_unit = 0;
         u8 ce_native = 0, ce_backoff = 0;
+        IR::SymKind dispatch_kind = IR::SymKind::None;
+        bool shared_params = false;
         i32 ce_credit = 0;
         u32 ce_skip = 0;
         Type* friend_of = nullptr;
@@ -762,6 +771,28 @@ inline MethodList::AllIter MethodList::All::begin() const {
 inline bool const_lref_obj(const Func* f) { return f->const_method && !f->vol_method; }
 
 struct Program {
+    usize keep_roots = 0;
+    Vec<IR::SymIdDef> symbols;
+    struct Arm {
+        Func* dispatcher;
+        Func* helper;
+        i64 id;
+    };
+    Vec<Arm> arms;
+    Vec<Pair<Var*, Func*>> finalizers;
+    UnorderedMap<const Func*, Var*> init_objects;
+    Vec<Pair<Func*, Func*>> init_hooks;
+    Vec<Pair<Var*, Func*>> local_statics;
+    UnorderedMap<const Var*, Var*> guard_objects;
+    Vec<IR::CatchMatch> matches;
+    Vec<IR::CastRequest> casts;
+    UnorderedMap<i64, i32> symbol_indices;
+    UnorderedMap<const Func*, IR::InitOrder> initializers;
+    static i64 symbol_code(IR::SymKind kind, i64 value) {
+        if (kind == IR::SymKind::WeakFuncPtr) kind = IR::SymKind::FuncPtr;
+        if (kind == IR::SymKind::ClassId && value < 0) kind = IR::SymKind::SubClassId;
+        return (i64(kind) << 32) | u32(value);
+    }
     Vec<Func*> funcs;
     Vec<Var*> globals;
     Vec<Var*> global_aliases;
@@ -805,6 +836,7 @@ struct Program {
     Var* exc_parked = nullptr;
     Var* exc_obj = nullptr;
     Var* exc_type = nullptr;
+    bool sharded = false, deferred_asm_error = false, ambiguous_union = false, needs_unity = false;
     bool has_handlers = false;
     bool has_coroutines = false;
     bool has_volatile = false;

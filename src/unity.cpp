@@ -20,6 +20,7 @@
 #include "front/parse_exprs.cpp"
 #include "front/parse_init.cpp"
 #include "front/parser.cpp"
+#include "front/link.cpp"
 #include "front/parse_decls.cpp"
 #include "front/parse_stmts.cpp"
 #include "front/sema_overload.cpp"
@@ -54,6 +55,9 @@
 #include "ir/host_names.cpp"
 #endif
 #include "ir/lower.cpp"
+#if defined(__linux__) && defined(FTL_OS_LINUX)
+#include "ir/shard_ir.cpp"
+#endif
 #include "ir/alias.cpp"
 #include "ir/mem2reg.cpp"
 #include "ir/simplify.cpp"

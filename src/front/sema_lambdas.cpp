@@ -66,13 +66,18 @@ Expr* Parser::use_var(Var* v, SrcLoc loc) {
     if (v->bf() && !captures_bitfield(v)) return member(use_var(v->bf_obj(), loc), *v->bf());
     if (v->const_agg && !v->global && !constexpr_image_of_.empty() && fn_ && !owns_var(fn_, v))
         if (auto it = constexpr_image_of_.find(v); it != constexpr_image_of_.end()) return var_ref(it->second, loc);
-    if (lambdas_.empty() ||v->global || fn_ != lambdas_.back()->fn || owns_var(fn_, v)) return var_ref(v, loc);
-    if (no_capture_fn_ == fn_ && !(v->name == S_this && lambdas_.back()->star_this)
-        && !(!vla_types_.empty() && vla_types_.contains(v) && can_capture(v, lambdas_.size() - 1))) {
-        if (none_of(lambdas_.back()->caps, [v](const auto& c) { return c.var == v; }))
-            return var_ref(v, loc);
+    if (lambdas_.empty() || v->global || fn_ != lambdas_.back()->fn || owns_var(fn_, v)) return var_ref(v, loc);
+    if (unevaluated()) {
+        usize level = lambdas_.size() - 1;
+        // VLA bounds need a real capture even in sizeof. Parenthesized
+        // decltype uses a hypothetical capture restored by the caller.
+        if ((!vla_types_.empty() && vla_types_.contains(v) && can_capture(v, level))
+            || (v->name == S_this && lambdas_.back()->star_this)
+            || (decltype_depth_ && no_capture_fn_ != fn_ && can_capture(v, level))
+            || any_of(lambdas_.back()->caps, [v](const auto& c) { return c.var == v; }))
+            return captured_ref(v, level, loc);
+        return var_ref(v, loc);
     }
-    if (decltype_depth_ && v->name != S_this && !can_capture(v, lambdas_.size() - 1)) return var_ref(v, loc);
     if (!can_capture(v, lambdas_.size() - 1) && v->name != S_this && v != this_var_ && !v->const_init
         && !v->is_const && !(v->cv & Var::obj_const) && !has_coro_ && !in_runtime()) [[unlikely]] {
         StringView n = interner().name(v->name);
@@ -229,8 +234,16 @@ Expr* Parser::lambda_expr(SrcLoc loc) {
     st->sd = arena().make<StructDef>();
     st->sd->name = interner().intern("__lambda" + std::to_string(lambda_counter_++));
     st->sd->is_closure = true;
+    st->sd->def_unit = u32(tu_count_);
     if (!is(Tok::RBrack)) st->sd->sm.deleted |= SmMoveAssign | SmCtor;
     st->sd->closure_of = fn_;
+    if (closure_anchor_) {
+        if (!closure_anchor_->var.cls && !closure_anchor_->var.primary && !closure_anchor_->object)
+            closure_anchor_->object = arena().make<Var*>(nullptr);
+        closure_vars_[st->sd] = *closure_anchor_;
+        ++closure_anchor_->next;
+    } else if (prog_.sharded) local_disc_[st->sd] = local_names_[{fn_, 0}]++;
+    Override nested_anchor(closure_anchor_, static_cast<ClosureAnchor*>(nullptr));
     st->sd->ns = cur_ns_;
     if (fn_ && cxx()) {
         usize k = closer(pos_ - 1) + 1;
@@ -1126,6 +1139,14 @@ Func* Parser::instantiate_generic_lambda(Type* cls, Vec<Expr*>& args, SrcLoc loc
     }
     last_noexcept_ = decl_nx, last_noexcept_spec_ = decl_nx_spec;
     Func* f = make_method(cls, S_operator_call, fty, params, by_type);
+    if (prog_.sharded && (!tb.empty() || self_param)) {
+        auto& args = link_args_[f];
+        for (auto& binding : tb) args.push_back(binding.second);
+        if (self_param) {
+            args.push_back({self_ty ? self_ty : self_cls});
+            args.push_back({nullptr, by_type ? -1 : i64(self_from)});
+        }
+    }
     if (contracts_at) declare_contracts(f, contracts_at, params, false);
     if (by_type || self_from)
         f->name = interner().intern(String(interner().name(f->name)) + "<" + key + ">");

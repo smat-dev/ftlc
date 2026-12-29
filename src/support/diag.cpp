@@ -465,9 +465,9 @@ bool warn_explicit(Warn w) {
     return warn_on(w) && (d.asked[int(w)] || d.pragma_enables[int(w)]);
 }
 
-bool warn_requested(Warn w) {
+bool warn_requested(Warn w, bool explicit_only) {
     DiagState& d = diag_state();
-    return !d.warn_none && d.enabled[int(w)];
+    return !d.warn_none && d.enabled[int(w)] && (!explicit_only || d.asked[int(w)]);
 }
 
 bool diag_quiet() { return soft_depth > 0; }
